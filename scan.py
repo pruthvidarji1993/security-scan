@@ -304,11 +304,14 @@ def pick(argv, flag, title, opts, enter, no_terminal, extra=()):
     tty = tty_in()
     if not tty:
         return set(no_terminal)
-    print(f"\n{title}\n(numbers separated by commas, a = all, n = none, Enter = "
+    print(f"\n{title}\n(numbers separated by commas, n = none, Enter = "
           f"{'none' if not enter else 'all' if set(enter) == set(keys) else ', '.join(sorted(enter, key=keys.index))})",
           file=sys.stderr)
     for n, (_, label) in enumerate(opts, 1):
         print(f"  {n}) {label}", file=sys.stderr)
+    all_n = len(keys) + 1
+    print(f"  {all_n}) All", file=sys.stderr)
+    print(f"  {all_n + 1}) Skip (none)", file=sys.stderr)
     while True:
         print("Your choice: ", end="", file=sys.stderr, flush=True)
         a = tty.readline().strip().lower().replace(" ", ",")
@@ -319,9 +322,11 @@ def pick(argv, flag, title, opts, enter, no_terminal, extra=()):
         if a == "n":
             return set()
         nums = [x for x in a.split(",") if x]
-        if nums and all(x.isdigit() and 1 <= int(x) <= len(keys) for x in nums):
-            return {keys[int(x) - 1] for x in nums}
-        print(f"Enter numbers 1-{len(keys)} separated by commas.", file=sys.stderr)
+        if nums and all(x.isdigit() and 1 <= int(x) <= all_n + 1 for x in nums):
+            if str(all_n + 1) in nums:
+                return set()
+            return set(keys) if str(all_n) in nums else {keys[int(x) - 1] for x in nums}
+        print(f"Enter numbers 1-{all_n + 1} separated by commas.", file=sys.stderr)
 
 
 def tty_in():
@@ -334,22 +339,46 @@ def tty_in():
         return None
 
 
+ASK = 0  # 1 when the run-mode question was asked, so later questions read "n of 4"
+
+
+def q(n):
+    return f"Question {n + ASK} of {3 + ASK}"
+
+
+def choose_mode(argv):
+    """Run mode: 1 scanners only, 2 scanners + AI, 3 AI only. None = not asked (a flag already decided, or no terminal)."""
+    if {"--no-ai", "--types", "--focus"} & set(argv):
+        return None
+    tty = tty_in()
+    if not tty:
+        return None
+    print("\nQuestion 1 of 4 - How should the scan run?\n  1) Scanners only (free, no AI)\n"
+          "  2) Scanners + AI review (uses tokens)\n  3) AI review only (uses tokens)", file=sys.stderr)
+    while True:
+        print("Your choice [1]: ", end="", file=sys.stderr, flush=True)
+        a = tty.readline().strip() or "1"
+        if a in ("1", "2", "3"):
+            return int(a)
+        print("Enter 1-3.", file=sys.stderr)
+
+
 def choose_scanners(argv):
     """Question 1. `--types` may also hold `ai` (= AI review of all areas, unless --focus narrows it)."""
     opts = [("sast", "SAST             semgrep, bandit"),
             ("sca", "SCA              pip-audit, npm audit, osv-scanner, supply-chain"),
             ("secrets", "Secret Scanning  gitleaks: committed keys, passwords, tokens")]
-    return pick(argv, "--types", "Question 1 of 3 - Scanners (free, no AI)", opts, SCANNERS, SCANNERS, extra=("ai",))
+    return pick(argv, "--types", f"{q(1)} - Scanners (free, no AI)", opts, SCANNERS, SCANNERS, extra=("ai",))
 
 
-def choose_focus(argv):
+def choose_focus(argv, enter=frozenset()):
     opts = [("authn", "Authentication     login, session, account security"),
             ("authz", "Authorization      access control, IDOR, mass assignment"),
             ("data", "Data security      injection, database, data protection"),
             ("endpoint", "Endpoint           API routes, CSRF/SSRF, file upload"),
             ("confidentiality", "Confidentiality   data leaks, caching, logging, privacy"),
             ("keys", "Key management     secrets, configuration, tokens")]
-    return pick(argv, "--focus", "Question 2 of 3 - AI code review by area (uses tokens)", opts, set(), FOCUS_ALL)
+    return pick(argv, "--focus", f"{q(2)} - AI code review by area (uses tokens)", opts, set(enter), FOCUS_ALL)
 
 
 def choose_model(argv):
@@ -363,7 +392,7 @@ def choose_model(argv):
     if not tty:
         return None
     opts = [None, "sonnet", "opus"]  # haiku cannot create the review file with the tools it is given
-    print("\nQuestion 3 of 3 - Which model for the AI review?\n  1) machine default\n  2) sonnet\n  3) opus",
+    print(f"\n{q(3)} - Which model for the AI review?\n  1) machine default\n  2) sonnet\n  3) opus",
           file=sys.stderr)
     while True:
         print("Your choice [1]: ", end="", file=sys.stderr, flush=True)
@@ -528,14 +557,18 @@ def main():
            "full_scan_every_days": 30, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
     if "--no-ai" in sys.argv:
         cfg["ai_review"] = False
-    global MODEL, TYPES, FOCUS
-    TYPES = choose_scanners(sys.argv)
+    global MODEL, TYPES, FOCUS, ASK
+    mode = choose_mode(sys.argv)
+    ASK = mode is not None
+    if mode == 1:
+        cfg["ai_review"] = False
+    TYPES = set() if mode == 3 else choose_scanners(sys.argv)
     ai_flag = "ai" in TYPES
     TYPES.discard("ai")
     if not cfg["ai_review"]:
         FOCUS = set()
     elif "--focus" in sys.argv or "--types" not in sys.argv or ai_flag:
-        FOCUS = choose_focus(sys.argv) if "--focus" in sys.argv or not ai_flag else set(FOCUS_ALL)
+        FOCUS = choose_focus(sys.argv, FOCUS_ALL if mode else ()) if "--focus" in sys.argv or not ai_flag else set(FOCUS_ALL)
     else:
         FOCUS = set()  # --types given without ai: the caller decided, do not ask
     if FOCUS:

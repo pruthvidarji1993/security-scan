@@ -45,45 +45,32 @@ The scan never installs them for you, because install scripts can run any code.
 To scan another folder, add its path at the end. Your project is never changed: nothing is
 added, edited or committed.
 
-**4. Answer three short questions** (see [Choosing what to scan](#choosing-what-to-scan)): which
-scanners, which areas Claude should review, and which model. **Pressing Enter on every question
-runs the three automatic scanners only, with no Claude review.** To get the Claude code review,
-pick at least one area in question 2 (`a` = all six).
-
-When it finishes, the findings are printed in the terminal, followed by the AI tokens used (if
-Claude reviewed code) and a note that scan history was saved. The report opens in your browser.
-
-## First scan and repeat scans
-
-- **First scan:** checks the whole project. A large project can take a while (see
-  [Time and cost](#time-and-cost)).
-- **Next scans:** check only what changed since the last scan. If nothing changed, it says so and
-  shows where the last report is.
-- **Once a month** it runs a full scan by itself, because a repeat scan can miss a change that
-  breaks a file you did not touch. Use `--full` to run a full scan right now, for example before
-  a client delivery.
-- **No git (e.g. a zip download)?** It still works: it remembers every file and checks only new
-  or changed ones. Unzip each new version into the **same folder**, because history is kept per
-  folder.
-- A scan that skipped a scanner or some AI areas does **not** save history (the terminal says so),
-  so the next scan does not skip code that was never fully checked.
+**4. Answer the short questions** (see [Choosing what to scan](#choosing-what-to-scan)): how to run
+(with or without Claude), which scanners, which areas Claude should review, and which model.
+**Pressing Enter on every question runs the three automatic scanners only, with no Claude review.**
+To get the Claude code review, choose mode 2 or 3 in question 1.
 
 ## Choosing what to scan
 
-In a terminal, the scan asks three questions. Type numbers separated by commas, `a` for all, `n`
-for none.
+In a terminal, the scan asks up to four questions. Type numbers separated by commas. Every list ends
+with **All** and **Skip (none)**; `n` also means none.
 
-1. **Scanners** (free): SAST (semgrep, bandit, Flutter and Android/iOS config checks), SCA (pip-audit, npm audit,
-   osv-scanner, supply-chain checks), Secret scanning (gitleaks). Enter = all three.
-2. **AI code review by area** (uses tokens): Authentication, Authorization, Data security,
-   Endpoint, Confidentiality, Key management. Enter or `n` = no Claude review.
-3. **Model** (only if you picked an area): machine default, sonnet or opus.
+1. **How should the scan run?** (Enter = 1)
+   1) Scanners only (free, no Claude), 2) Scanners + AI review (uses tokens), 3) AI review only (uses tokens).
+2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks),
+   SCA (pip-audit, npm audit, osv-scanner, supply-chain checks), Secret scanning (gitleaks). Enter = all three.
+3. **AI code review by area** (uses tokens; asked for 2 and 3): Authentication, Authorization, Data security,
+   Endpoint, Confidentiality, Key management. Enter = all six.
+4. **Model** (only if you picked an area): machine default, sonnet or opus.
+
+If you pass `--no-ai`, `--types` or `--focus`, question 1 is not asked and the remaining questions
+keep their older numbering (1 to 3, Enter on the areas = none).
 
 Login, permission and data-leak problems are found only by the Claude review, not by the scanners.
 Fewer areas means a shorter, cheaper review, but problems outside those areas are not looked for.
 
-Scheduled and piped runs (cron, CI) never ask: they run all scanners, all six areas and your
-`claude` CLI's default model.
+Scheduled and piped runs (cron, CI) never ask: with no options they run all scanners, all six areas and
+your `claude` CLI's default model, which is the paid path. See [CI (Jenkins, GitHub Actions)](#ci-jenkins-github-actions).
 
 ## Options
 
@@ -100,6 +87,26 @@ Add these after the command (or after the path). Any option skips the question i
 
 Example: `--types sast,secrets --focus authz,keys --model sonnet` asks nothing and runs two
 scanners plus a Claude review of authorization and key management.
+
+## CI (Jenkins, GitHub Actions)
+
+No terminal means no questions, so pass options. Free scan, no Claude and no API key:
+
+```bash
+./run.sh . --no-open --no-ai --types sast,sca,secrets --full
+```
+
+With the Claude review, the `claude` CLI must be installed and logged in on the agent. `--model` only
+picks a model name; it does not carry credentials. In Jenkins, store `ANTHROPIC_API_KEY` as a secret
+text credential:
+
+```groovy
+withCredentials([string(credentialsId: 'anthropic-api-key', variable: 'ANTHROPIC_API_KEY')]) {
+  sh './run.sh . --no-open --types sast,sca,secrets --focus authn,authz,keys --full'
+}
+```
+
+The step passes even when findings exist; read the report in `reports/`.
 
 ## Reading the report
 
