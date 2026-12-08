@@ -365,7 +365,7 @@ def choose_mode(argv):
 
 def choose_scanners(argv):
     """Question 1. `--types` may also hold `ai` (= AI review of all areas, unless --focus narrows it)."""
-    opts = [("sast", "SAST             semgrep, bandit"),
+    opts = [("sast", "SAST             semgrep, bandit, Docker/Kubernetes/Terraform config checks"),
             ("sca", "SCA              pip-audit, npm audit, osv-scanner, supply-chain"),
             ("secrets", "Secret Scanning  gitleaks: committed keys, passwords, tokens")]
     return pick(argv, "--types", f"{q(1)} - Scanners (free, no AI)", opts, SCANNERS, SCANNERS, extra=("ai",))

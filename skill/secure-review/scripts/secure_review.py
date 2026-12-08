@@ -348,6 +348,9 @@ TOOL_DESC = {
     "native-config-checks": "Checks Android and iOS settings (manifest, network config, Info.plist, signing) for debuggable builds, cleartext HTTP and the debug key.",
     "mobile-resilience": "Checks a mobile app for rooted-device / jailbreak / tamper detection (OWASP Mobile M7).",
     "gitleaks": "Searches the code and its git history for passwords, API keys and tokens that were committed.",
+    "iac-checks": "Checks Dockerfiles, docker-compose files, Kubernetes manifests and Terraform for risky configuration: "
+                 "privileged containers, containers running as root, host namespace sharing, open security groups, "
+                 "public storage and unencrypted data.",
     "python-tools": "Installs the Python-based scanners the first time they are needed.",
 }
 
@@ -382,6 +385,8 @@ SKIP_IMPACT = {
     "flutter-checks": "Flutter insecure storage, disabled TLS checks and weak crypto are not checked.",
     "native-config-checks": "Android manifest, network config, Info.plist and signing settings are not checked.",
     "mobile-resilience": "Root / jailbreak / tamper detection (OWASP Mobile M7) is not checked.",
+    "iac-checks": "Dockerfile, docker-compose, Kubernetes and Terraform misconfigurations (privileged containers, "
+                  "open security groups, public storage) are not checked.",
 }
 
 
@@ -818,6 +823,147 @@ def scan_resilience(root, proj, changed, tools):
                     "Treat it as one layer, never as the only protection; low-risk apps may accept this.", "A05", 693)]
 
 
+# ---- IaC / container config checks (Dockerfile, docker-compose, Kubernetes manifests, Terraform) --------
+# Pattern checks against the whole file text, same approach as FLUTTER_NATIVE above - not a YAML/HCL parser,
+# so unusual formatting can be missed. Deterministic misconfiguration checks (privileged containers, open
+# security groups, public storage, root containers), without needing a vulnerability database or any new dependency.
+# Matches Dockerfile, dockerfile, Containerfile (Podman/Buildah), and the common prefix/suffix variants
+# (api.Dockerfile, Dockerfile.prod, worker.Containerfile.dev) - not only the bare default name.
+DOCKERFILE_RX = re.compile(r"(^|/)([\w.-]+\.)?(Dockerfile|Containerfile)(\.[\w.-]+)?$", re.I)
+COMPOSE_RX = re.compile(r"(^|/)(docker-)?compose(\.[\w.-]+)?\.ya?ml$", re.I)
+# A compose file can point `dockerfile:` at a build file with any name; caught separately, not by DOCKERFILE_RX.
+COMPOSE_DOCKERFILE_REF = re.compile(r"(?m)^\s*dockerfile:\s*[\"']?([^\s\"'#]+)")
+
+DOCKERFILE_LINE = [  # (regex, title, severity, owasp, cwe, fix)
+    (r"^\s*FROM\s+\S+:latest\b", "Base image pinned to the `latest` tag", "low", "A06", 1104,
+     "Pin the base image to a specific version or digest so builds are reproducible and auditable."),
+    (r"^\s*ADD\s+https?://", "ADD fetches a remote URL directly into the image", "medium", "A08", 494,
+     "Use COPY for local files; if a remote artifact is required, download it and verify a checksum first."),
+]
+
+IAC_YAML_RULES = [  # (regex, title, severity, owasp, cwe, fix); Kubernetes manifests and docker-compose
+    (r"(?m)^\s*privileged:\s*true\b", "Container runs in privileged mode", "critical", "A05", 250,
+     "Remove `privileged: true`; grant only the specific Linux capabilities the container needs."),
+    (r"(?m)^\s*allowPrivilegeEscalation:\s*true\b", "Container allows privilege escalation", "high", "A05", 269,
+     "Set `allowPrivilegeEscalation: false`."),
+    (r"(?m)^\s*hostNetwork:\s*true\b", "Pod shares the host's network namespace", "high", "A05", 668,
+     "Remove `hostNetwork: true` unless the workload specifically needs host networking."),
+    (r"(?m)^\s*hostPID:\s*true\b", "Pod shares the host's process namespace", "high", "A05", 668,
+     "Remove `hostPID: true`."),
+    (r"(?m)^\s*hostIPC:\s*true\b", "Pod shares the host's IPC namespace", "high", "A05", 668,
+     "Remove `hostIPC: true`."),
+    (r"(?m)^\s*runAsNonRoot:\s*false\b", "Container is explicitly allowed to run as root", "medium", "A05", 250,
+     "Set `runAsNonRoot: true` and a non-root `runAsUser`."),
+    (r"add:\s*\n(\s*-\s*\S+\s*\n)*\s*-\s*[\"']?(ALL|SYS_ADMIN|NET_ADMIN)[\"']?",
+     "Container adds a dangerous Linux capability", "high", "A05", 250,
+     "Drop ALL capabilities by default and add back only the specific ones the container needs."),
+    (r"(?m)^\s*image:\s*[\"']?\S+:latest[\"']?\s*$", "Container image pinned to the `latest` tag", "low", "A06", 1104,
+     "Pin the image to a specific version or digest."),
+    (r"(?im)^\s*-?\s*name:\s*[\"']?\w*(password|secret|token|api[_-]?key)\w*[\"']?\s*\n\s*value:\s*[\"']?\S",
+     "Possible secret set as a plaintext env value", "medium", "A02", 798,
+     "Use `valueFrom.secretKeyRef` and a Kubernetes Secret instead of a literal value."),
+]
+
+TERRAFORM_RULES = [  # (regex, title, severity, owasp, cwe, fix)
+    (r'cidr_blocks\s*=\s*\[[^\]]*"0\.0\.0\.0/0"', "Security group rule open to the entire internet (0.0.0.0/0)",
+     "high", "A05", 284, "Restrict the CIDR block to the specific ranges that need access."),
+    (r'acl\s*=\s*"public-read(-write)?"', "Storage bucket ACL allows public access", "critical", "A05", 284,
+     "Remove the public ACL; use a private ACL and share access via signed URLs or IAM."),
+    (r"publicly_accessible\s*=\s*true", "Database instance is publicly accessible", "high", "A05", 284,
+     "Set `publicly_accessible = false` and reach the database through a VPC, bastion or VPN."),
+    (r"(storage_encrypted|encrypted)\s*=\s*false", "Storage is not encrypted at rest", "medium", "A02", 311,
+     "Set the encryption flag to true (and a KMS key if required)."),
+    (r'\b(access_key|secret_key)\s*=\s*"[^"$][^"]*"', "Cloud provider credentials hardcoded in Terraform",
+     "critical", "A07", 798,
+     "Remove the literal credential; use environment variables, a shared credentials file, or short-lived IAM roles."),
+]
+
+
+def dockerfile_runs_as_root(text):
+    """The last USER instruction decides; none at all, or switched back to root, means the container runs as root."""
+    users = re.findall(r"(?im)^\s*USER\s+(\S+)", text)
+    return not users or users[-1].strip("\"'").lower() in ("root", "0")
+
+
+def scan_dockerfile_rules(text, rel, found):
+    """The checks shared by every Dockerfile, however the file ended up in scope (by name or by a compose reference)."""
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for rx, title, sev, ow, cwe, fix in DOCKERFILE_LINE:
+            if re.search(rx, line):
+                found.append(finding("iac-checks", title, sev, title, rel, n, line.strip()[:200], fix, ow, cwe))
+    if dockerfile_runs_as_root(text):
+        found.append(finding("iac-checks", "no-non-root-user", "medium", "No USER instruction: the container likely runs as root",
+                             rel, None, "No instruction switching to a non-root user was found in the Dockerfile.",
+                             "Create a non-root user and switch to it with a USER instruction before the final CMD/ENTRYPOINT.",
+                             "A05", 250))
+
+
+def scan_iac(root, changed, tools):
+    name = "iac-checks"
+    root = Path(root)
+    found, seen = [], {"dockerfile": 0, "manifest": 0, "terraform": 0}
+    skip = SKIP_DIRS | SKIP_SCAN_DIRS
+    dockerfile_seen, compose_refs = set(), set()
+    for dp, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        for f in files:
+            is_dockerfile, is_compose = DOCKERFILE_RX.search(f), COMPOSE_RX.search(f)
+            is_yaml = f.lower().endswith((".yaml", ".yml")) and not is_compose
+            is_tf = f.endswith(".tf")
+            if not (is_dockerfile or is_compose or is_yaml or is_tf):
+                continue
+            path = Path(dp, f)
+            rel = rel_path(path, root)
+            if changed is not None and rel not in changed:
+                continue
+            try:
+                if path.stat().st_size > 1_000_000:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if is_dockerfile:
+                seen["dockerfile"] += 1
+                dockerfile_seen.add(rel)
+                scan_dockerfile_rules(text, rel, found)
+            elif is_compose or (is_yaml and "apiVersion:" in text and "kind:" in text):
+                seen["manifest"] += 1
+                for rx, title, sev, ow, cwe, fix in IAC_YAML_RULES:
+                    for m in re.finditer(rx, text):
+                        found.append(finding(name, title, sev, title, rel, text[:m.start()].count("\n") + 1,
+                                             m.group(0).strip()[:200], fix, ow, cwe))
+                if is_compose:  # `dockerfile: web.docker` points at a build file that may not match any naming pattern above
+                    compose_refs |= {rel_path((path.parent / m.group(1)).resolve(), root)
+                                     for m in COMPOSE_DOCKERFILE_REF.finditer(text)}
+            elif is_tf:
+                seen["terraform"] += 1
+                for rx, title, sev, ow, cwe, fix in TERRAFORM_RULES:
+                    for m in re.finditer(rx, text):
+                        found.append(finding(name, title, sev, title, rel, text[:m.start()].count("\n") + 1,
+                                             m.group(0).strip()[:200], fix, ow, cwe))
+    for rel in sorted(compose_refs - dockerfile_seen):
+        if changed is not None and rel not in changed:
+            continue
+        path = root / rel
+        try:
+            if not path.is_file() or path.stat().st_size > 1_000_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        seen["dockerfile"] += 1
+        scan_dockerfile_rules(text, rel, found)
+    if not any(seen.values()):
+        tools.append(tool(name, ".", "skipped", "no Dockerfile, docker-compose, Kubernetes manifest or Terraform file found"))
+        return []
+    tools.append(tool(name, ".", "ran",
+                      f"{seen['dockerfile']} Dockerfile(s), {seen['manifest']} manifest(s), {seen['terraform']} Terraform file(s)",
+                      len(found)))
+    return found
+
+
 def scan_semgrep(root, stacks, changed, tools):
     # Only registry packs verified to exist: an unknown pack fails the whole semgrep run.
     packs = {"python": "p/python", "django": "p/django", "flask": "p/flask", "react": "p/react",
@@ -958,6 +1104,8 @@ def cmd_scan(a):
     if mode != "deps":
         if "sast" in want and py_ready():
             found += guarded("semgrep", ".", tools, scan_semgrep, root, stacks, changed, tools)
+        if "sast" in want:
+            found += guarded("iac-checks", ".", tools, scan_iac, root, changed, tools)
         if "secrets" in want:
             found += guarded("gitleaks", ".", tools, scan_gitleaks, root, mode, changed, is_git, tools, raw, base)
     found = [f for f in found if not re.match(r"(.*/)?\.(claude|secure-review)/", f.get("file") or "")]
@@ -1414,6 +1562,55 @@ def cmd_selftest(_):
         assert "OWASP Mobile Top 10 (2024)" in page and "Insufficient Binary Protections" in page and "Mobile M7" in page
         scan["meta"]["projects"] = [p for p in projs if p["path"] == "api"]
         assert "OWASP Mobile Top 10" not in render({**scan, "findings": []}, {}, []), "web-only repo must not get the mobile section"
+
+    with tempfile.TemporaryDirectory() as t:  # IaC checks: Dockerfile, docker-compose, Kubernetes manifest, Terraform
+        ir = Path(t)
+        (ir / "Dockerfile").write_text("FROM node:latest\nADD https://example.com/x.sh /x.sh\nCMD [\"node\", \"app.js\"]\n")
+        (ir / "api").mkdir()
+        (ir / "api/Dockerfile").write_text("FROM node:20-slim\nUSER appuser\nCMD [\"node\", \"app.js\"]\n")
+        (ir / "worker.Dockerfile").write_text("FROM python:latest\nUSER worker\n")  # prefix-named variant
+        (ir / "Containerfile").write_text("FROM alpine:3.19\n")  # Podman/Buildah convention, no USER
+        (ir / "docker").mkdir()
+        (ir / "docker/custom.build").write_text("FROM golang:latest\n")  # name matches no pattern; only reachable via compose
+        (ir / "docker-compose.yml").write_text(
+            "services:\n  web:\n    image: myapp:latest\n    privileged: true\n    cap_add:\n      - SYS_ADMIN\n"
+            "  worker:\n    build:\n      context: .\n      dockerfile: docker/custom.build\n")
+        (ir / "k8s").mkdir()
+        (ir / "k8s/deploy.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      hostNetwork: true\n"
+            "      containers:\n        - name: app\n          securityContext:\n            allowPrivilegeEscalation: true\n"
+            "            runAsNonRoot: false\n          env:\n            - name: DB_PASSWORD\n              value: hunter22\n")
+        (ir / "not-k8s.yaml").write_text("privileged: true\nname: x\n")  # no apiVersion/kind: not a manifest, ignored
+        (ir / "main.tf").write_text(
+            'resource "aws_security_group_rule" "x" {\n  cidr_blocks = ["0.0.0.0/0"]\n}\n'
+            'resource "aws_s3_bucket" "b" {\n  acl = "public-read"\n}\n'
+            'resource "aws_db_instance" "d" {\n  publicly_accessible = true\n  storage_encrypted = false\n}\n'
+            'provider "aws" {\n  access_key = "AKIAABCDEFGHIJKLMNOP"\n  secret_key = "x"\n}\n')
+        tl = []
+        got = scan_iac(ir, None, tl)
+        titles = {(f["title"], f["file"]) for f in got}
+        assert ("Base image pinned to the `latest` tag", "Dockerfile") in titles
+        assert ("ADD fetches a remote URL directly into the image", "Dockerfile") in titles
+        assert ("No USER instruction: the container likely runs as root", "Dockerfile") in titles
+        assert not any(f["file"] == "api/Dockerfile" for f in got), [f for f in got if f["file"] == "api/Dockerfile"]
+        assert ("Base image pinned to the `latest` tag", "worker.Dockerfile") in titles  # prefix-named Dockerfile
+        assert not any(f["file"] == "worker.Dockerfile" and "USER" in f["title"] for f in got)  # it has a USER
+        assert ("No USER instruction: the container likely runs as root", "Containerfile") in titles  # Podman naming
+        assert ("Base image pinned to the `latest` tag", "docker/custom.build") in titles  # found only via compose's `dockerfile:` key
+        assert ("No USER instruction: the container likely runs as root", "docker/custom.build") in titles
+        for title in ("Container image pinned to the `latest` tag", "Container runs in privileged mode",
+                      "Container adds a dangerous Linux capability"):
+            assert (title, "docker-compose.yml") in titles, title
+        for title in ("Pod shares the host's network namespace", "Container allows privilege escalation",
+                      "Container is explicitly allowed to run as root", "Possible secret set as a plaintext env value"):
+            assert (title, "k8s/deploy.yaml") in titles, title
+        assert not any(f["file"] == "not-k8s.yaml" for f in got)
+        for title in ("Security group rule open to the entire internet (0.0.0.0/0)", "Storage bucket ACL allows public access",
+                      "Database instance is publicly accessible", "Storage is not encrypted at rest",
+                      "Cloud provider credentials hardcoded in Terraform"):
+            assert (title, "main.tf") in titles, title
+        assert tl[0]["tool"] == "iac-checks" and "5 Dockerfile(s), 2 manifest(s), 1 Terraform file(s)" in tl[0]["note"]
+        assert scan_iac(ir, {"api/Dockerfile"}, []) == []  # diff mode: only the changed file is read, and it is clean
 
     osv = {"results": [{"source": {"path": "/r/php/composer.lock"}, "packages": [
         {"package": {"name": "guzzlehttp/guzzle", "version": "7.4.0", "ecosystem": "Packagist"},

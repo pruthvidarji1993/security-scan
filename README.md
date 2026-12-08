@@ -57,8 +57,9 @@ with **All** and **Skip (none)**; `n` also means none.
 
 1. **How should the scan run?** (Enter = 1)
    1) Scanners only (free, no Claude), 2) Scanners + AI review (uses tokens), 3) AI review only (uses tokens).
-2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks),
-   SCA (pip-audit, npm audit, osv-scanner, supply-chain checks), Secret scanning (gitleaks). Enter = all three.
+2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks,
+   container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
+   Secret scanning (gitleaks). Enter = all three.
 3. **AI code review by area** (uses tokens; asked for 2 and 3): Authentication, Authorization, Data security,
    Endpoint, Confidentiality, Key management. Enter = all six.
 4. **Model** (only if you picked an area): machine default, sonnet or opus.
@@ -152,6 +153,7 @@ The scanners are free. Only the Claude review costs tokens.
 | Flutter apps | Tokens in SharedPreferences, disabled TLS checks, hardcoded keys, weak crypto, unsafe SQL and WebViews, secrets in logs, debuggable or backup-enabled Android builds, iOS App Transport Security off, release builds signed with the debug key |
 | Android and iOS projects | Debuggable or backup-enabled builds, cleartext HTTP (manifest and network security config), iOS App Transport Security off, release builds signed with the debug key; Java/Kotlin/Swift code rules via semgrep |
 | Java / Kotlin services | Injection, weak crypto, unsafe deserialization and XXE (semgrep with findsecbugs), vulnerable Maven libraries from `pom.xml`. Gradle projects need a `gradle.lockfile` (`./gradlew dependencies --write-locks`) |
+| Containers and infrastructure config (Docker, Kubernetes, Terraform) | Containers that run as root or in privileged mode, containers sharing the host's network or process space, unpinned (`:latest`) images, secrets set as plain text instead of a secret store, cloud security groups open to the internet, public storage, databases open to the public internet, unencrypted storage, hardcoded cloud credentials |
 | Mobile apps (OWASP Mobile Top 10) | For Flutter, React Native, Android and iOS projects the report adds an **OWASP Mobile Top 10 (2024)** table (M1-M10) next to the web Top 10, and tags each finding with its mobile category. Includes **rooted-device / jailbreak detection** (M7): the scan reports apps that have no root, jailbreak or tamper check, and Claude judges whether an existing check is real. Also covered: insecure storage, cleartext or user-CA network trust, debuggable builds, weak crypto, vulnerable libraries. Web-only projects do not get this table |
 | Claude code review | Users reaching other users' data, admin pages without login checks, unverified tokens, injection, weak password storage, missing rate limits, unsafe uploads, risky deploy settings |
 
