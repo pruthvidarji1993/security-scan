@@ -36,23 +36,13 @@ flaws. You do not set anything up per project.
 
 ## How it works
 
-```mermaid
-flowchart TD
-    A["Run one command<br/>in your project folder"] --> B{"Required tools present?<br/>git, python3, claude"}
-    B -- "something's missing" --> B1["Shows what's missing and<br/>asks before installing it"]
-    B1 --> C
-    B -- "all present" --> C["Detects your stack<br/>(Next.js, Django, Flutter, Android, Docker, ...)"]
-    C --> D{"A few quick questions<br/>(skipped if you pass flags)"}
-    D --> E["Scanners<br/>SAST + dependencies + secrets<br/>free, always runs"]
-    D --> F["Claude code review<br/>finds login / access-control bugs<br/>optional, uses tokens"]
-    E --> G["Merge and verify findings"]
-    F --> G
-    G --> H["One HTML report:<br/>risk rating, evidence, fixes"]
-    H --> I["Open it, or send it to a client"]
-```
+![How a scan runs: run one command, check tools, detect your stack, run scanners and an optional AI review, get one HTML report](docs/how-it-works.gif)
 
-Every run after the first only looks at what changed since the last scan (unless you ask for a
-full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
+A missing tool is offered for install before anything else runs. Scanners (SAST, dependencies,
+secrets) always run and are free. The Claude code review is the one optional, paid step — on by
+default when you answer the questions, skippable with `--no-ai`. Both feed one merged, verified
+HTML report. Every run after the first only looks at what changed since the last scan (unless you
+ask for a full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
 
 ## What gets scanned
 
