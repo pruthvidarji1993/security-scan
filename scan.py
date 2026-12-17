@@ -5,7 +5,7 @@ Per repo: deterministic scan (secure-review skill) -> best-effort AI review via
 headless `claude -p` -> HTML report. A repo is rescanned only when HEAD moved, and then only the
 commits since the last completed scan. Stdlib only. Usage: scan.py [path...] [--full] [--selftest]
 """
-import fcntl, fnmatch, hashlib, json, os, re, subprocess, sys, tempfile, threading, time
+import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -439,6 +439,21 @@ def choose_model(argv):
         print("Enter 1-3.", file=sys.stderr)
 
 
+def claude_available():
+    """A cheap, one-time check that `claude` is on PATH and can actually answer, so a missing or
+    logged-out CLI is caught once with one clear message, instead of every repo's AI review silently
+    failing pass by pass (and, on a schedule, burning through review_timeout_sec per repo for nothing)."""
+    if not shutil.which("claude"):
+        return False, "the `claude` CLI is not installed or not on PATH"
+    with tempfile.TemporaryDirectory() as tmp:  # throwaway dir: keeps the Edit tool's scope off this repo
+        t, _, err = claude_pass(HERE, Path(tmp), 30, "Reply with exactly: ok")
+    global TOKENS
+    TOKENS += t
+    if err:
+        return False, f"`claude` did not respond ({err}); check it is installed and logged in"
+    return True, None
+
+
 def claude_pass(repo, out, timeout, prompt):
     """One headless `claude -p` run. Returns (tokens, cost, error or None)."""
     # Token control: only the 4 tools it needs, no skills/MCP servers/session file, and settings from
@@ -569,6 +584,11 @@ def ai_review(repo, out, cfg, files, stacks=()):
         if got < len(wave) and retries and got:  # a pass that wrote nothing (overload, crash) is retried once,
             retries -= 1                          # and does not use up the pass limit
             batches_left += len(wave) - got
+            backoff = cfg["review_retry_backoff_sec"]
+            if backoff:
+                say(f"{len(wave) - got} pass(es) wrote nothing; waiting {backoff}s before retrying "
+                    "(this is often a rate limit)")
+                time.sleep(backoff)
         if not got:
             break
         merged, left = merge_parts(parts, files)
@@ -632,7 +652,7 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=()):
 def main():
     cfg = {"roots": [], "projects": [], "exclude": [], "max_repos_per_run": 10,
            "review_timeout_sec": 1500, "ai_review": True, "review_batch_files": 40, "review_max_passes": 0,
-           "review_parallel": "auto", "review_parallel_max": 8,
+           "review_parallel": "auto", "review_parallel_max": 8, "review_retry_backoff_sec": 20,
            "full_scan_every_days": 30, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
     if "--no-ai" in sys.argv:
         cfg["ai_review"] = False
@@ -661,6 +681,15 @@ def main():
     if not TYPES:
         sys.exit("[security-scan] nothing selected: pick at least one scanner or one AI area")
     cfg["ai_review"] = bool(FOCUS)
+    if FOCUS:
+        ok, why = claude_available()
+        if not ok:
+            if TYPES - {"ai"}:  # some scanners were also picked: degrade to scanners-only for this run
+                say(f"AI review skipped: {why}. Continuing with scanners only.")
+                FOCUS, cfg["ai_review"] = set(), False
+                TYPES.discard("ai")
+            else:
+                sys.exit(f"[security-scan] AI review was selected but {why}.")
     if speed == "quick":
         cfg["full_scan_every_days"] = 0  # Quick stays diff-only, never triggers a periodic full re-scan
     if FOCUS:
@@ -867,7 +896,8 @@ def selftest():
         with tempfile.TemporaryDirectory() as t:
             out = Path(t)
             names = [f"f{i}.js" for i in range(6)]
-            cfg = {"review_batch_files": 2, "review_max_passes": 3, "review_parallel": 3, "review_timeout_sec": 5}
+            cfg = {"review_batch_files": 2, "review_max_passes": 3, "review_parallel": 3, "review_timeout_sec": 5,
+                   "review_retry_backoff_sec": 0}
             status, left = ai_review(Path(t), out, cfg, names)
             r = json.loads((out / "review.json").read_text())
             assert (status, left) == ("ok", []) and len(r["reviewed"]) == 6, (status, left, r)
@@ -884,6 +914,20 @@ def selftest():
             assert ai_review(Path(t), out / "z", cfg, [f"h{i}.js" for i in range(6)]) == ("ok", [])
     finally:
         claude_pass = real
+    # claude_available: missing binary, a working CLI (tokens counted), and one that errors out
+    global TOKENS
+    real_which = shutil.which
+    shutil.which = lambda name: None
+    assert claude_available() == (False, "the `claude` CLI is not installed or not on PATH")
+    shutil.which, real, before = lambda name: "/usr/bin/claude", claude_pass, TOKENS
+    try:
+        claude_pass = lambda *a: (5, 0, None)
+        assert claude_available() == (True, None) and TOKENS == before + 5
+        claude_pass = lambda *a: (0, 0, "rc=1")
+        ok, why = claude_available()
+        assert not ok and "rc=1" in why, why
+    finally:
+        claude_pass, shutil.which = real, real_which
     assert [auto_parallel(n, 8) for n in (100, 500, 2000, 9000)] == [2, 3, 6, 8]
     assert auto_parallel(9000, 4) == 4  # cap always wins
     assert choose_speed(["--speed", "quick"]) == "quick"
