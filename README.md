@@ -2,13 +2,57 @@
 
 ![security-scan: one command security scan for any project](docs/social-preview.png)
 
-One command that checks your project for security problems and gives you a report you can read
-or send to a client.
+## What is this?
+
+**security-scan** is a one-command security checkup for any software project. Point it at a
+project folder and it tells you, in plain language, where the security risks are and how to fix
+them — no security background needed, and nothing to configure per project.
 
 It works out what your project is built with (Next.js, React, Node API, Django, Flask, FastAPI,
-PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), runs the right security tools, and can then have Claude read
-your code for the problems tools usually miss: users seeing other users' data, missing login
-checks, forged tokens and similar flaws. You do not set anything up per project.
+PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), runs
+the right security tools for it, and can then have Claude read your code for the problems tools
+usually miss: users seeing other users' data, missing login checks, forged tokens and similar
+flaws. You do not set anything up per project.
+
+## Why use it
+
+- **Zero setup.** It detects your stack and picks the right checks itself — you never choose a
+  security standard or configure a tool.
+- **Finds what basic tools miss.** Automated scanners are good at spotting risky code patterns and
+  outdated libraries, but they cannot tell whether a login page actually checks who is logging in,
+  or whether one user can read another user's data. The optional Claude code review looks for
+  exactly that kind of real-world, human-style flaw.
+- **One clear report, not ten tool outputs.** Every tool's findings are merged into a single HTML
+  report: a plain-language risk summary, the affected file and line, how someone could exploit it,
+  and how to fix it — ready to read yourself or send straight to a client.
+- **Safe to run on anything.** It only reads your project. It never edits, installs, or commits
+  anything in it.
+- **Pay only for what you choose.** The automated scanners (SAST, dependency, and secret scanning)
+  are always free. The Claude code review is optional, and the token cost is shown at the end of
+  every run.
+- **Scales from one developer to a whole team.** Run it by hand on one project, schedule it weekly
+  across every project on a machine, wire it into CI, or use it as a `/secure-review` skill inside
+  Claude Code.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A["Run one command<br/>in your project folder"] --> B{"Required tools present?<br/>git, python3, claude"}
+    B -- "something's missing" --> B1["Shows what's missing and<br/>asks before installing it"]
+    B1 --> C
+    B -- "all present" --> C["Detects your stack<br/>(Next.js, Django, Flutter, Android, Docker, ...)"]
+    C --> D{"A few quick questions<br/>(skipped if you pass flags)"}
+    D --> E["Scanners<br/>SAST + dependencies + secrets<br/>free, always runs"]
+    D --> F["Claude code review<br/>finds login / access-control bugs<br/>optional, uses tokens"]
+    E --> G["Merge and verify findings"]
+    F --> G
+    G --> H["One HTML report:<br/>risk rating, evidence, fixes"]
+    H --> I["Open it, or send it to a client"]
+```
+
+Every run after the first only looks at what changed since the last scan (unless you ask for a
+full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
 
 ## What gets scanned
 
@@ -27,6 +71,12 @@ The mobile table lists **M1 Improper Credential Usage, M2 Supply Chain, M3 Insec
 
 **1. You need:** `python3` 3.10+, `git`, and the `claude` CLI logged in. Without `claude` it
 still runs, but only the automatic tools, not the code review.
+
+If any of these are missing, the command below detects it, tells you what's missing, and asks
+before installing anything (`brew` on macOS; `apt`/`dnf`/`yum`/`pacman`/`zypper`/`apk` with `sudo`
+on Linux; `npm` for the `claude` CLI). Say no and it explains how to install it yourself instead.
+Installing `claude` still leaves you needing to log in once (just run `claude`) before the AI
+review can run.
 
 **2. Install your project's dependencies** (`npm install`, `composer install`, `pod install`, `flutter pub get`).
 The scan never installs them for you, because install scripts can run any code.
@@ -175,6 +225,7 @@ checks need `node_modules`, so install dependencies first for the full picture.
 | `--model haiku` fails | Use sonnet or opus |
 | "a scan is already running" | Wait for the other scan to finish, or stop it with `pkill -f security-scan/scan.py` |
 | `skipped` rows in the report | Install dependencies or commit the lockfile it names, then scan again |
+| "AI review skipped: `claude` ..." / "AI review was selected but `claude` ..." | Checked once per run, before scanning starts, so a missing or logged-out `claude` CLI doesn't fail silently per repo. Install/log in to `claude`, or choose scanners only |
 
 Git version of the quick start:
 
@@ -187,8 +238,11 @@ git clone https://github.com/pruthvidarji1993/security-scan.git ~/.cache/securit
 ## Scan many projects on a schedule
 
 ```bash
-./setup.sh --schedule      # macOS: every Monday at 09:00
+./setup.sh --schedule      # every Monday at 09:00: launchd on macOS, cron on Linux
 ```
+
+On Linux this adds a line to your crontab (re-running `--schedule` replaces it, so it's safe to
+re-run); on macOS it installs a `launchd` agent. Logs go to `logs/scan.log` either way.
 
 Then edit [`config.json`](config.json):
 
@@ -203,6 +257,7 @@ Then edit [`config.json`](config.json):
 | `review_max_passes` | Most rounds per project per run. Default `0` = no limit, every source file is read. Set a number to cap cost; files left over are read first on the next scan |
 | `review_parallel` | Rounds run at the same time. Default `"auto"`: scales with how many files are being reviewed (2 under 200 files, 3 under 1,000, 6 under 5,000, else 8), capped by `review_parallel_max`. Set a number to pin it (`1` if you hit Claude usage limits) |
 | `review_parallel_max` | Upper bound for `"auto"` (default 8). Raising it finishes a large repo sooner but spends the same total tokens faster, and risks per-minute rate limits |
+| `review_retry_backoff_sec` | Pause before retrying a round that wrote nothing back, e.g. during a usage-limit throttle (default 20). `0` = retry immediately |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
 New projects under `roots` are found automatically, and only projects with new commits are
