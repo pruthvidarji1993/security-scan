@@ -464,10 +464,15 @@ def claude_pass(repo, out, timeout, prompt):
     """One headless `claude -p` run. Returns (tokens, cost, error or None)."""
     # Token control: only the 4 tools it needs, no skills/MCP servers/session file, and settings from
     # the user only (the scanned repo's own .claude/settings.json is untrusted). Measured: ~36k -> ~8k
-    # fixed tokens per run.
+    # fixed tokens per run. --safe-mode additionally keeps the scanned repo's own CLAUDE.md out of
+    # context (untrusted, and no accuracy loss: the review's instructions all come from the prompt
+    # itself). --exclude-dynamic-system-prompt-sections moves the per-repo bits (cwd, git status) out
+    # of the system prompt, so the system prompt + tool definitions are identical on every call and
+    # can actually be served from Anthropic's prompt cache instead of differing every time.
     cmd = ["claude", "-p", prompt, "--output-format", "json",
            "--tools", "Read,Grep,Glob,Edit", "--disable-slash-commands", "--strict-mcp-config",
-           "--no-session-persistence", "--setting-sources", "user", *(["--model", MODEL] if MODEL else []),
+           "--no-session-persistence", "--setting-sources", "user", "--safe-mode",
+           "--exclude-dynamic-system-prompt-sections", *(["--model", MODEL] if MODEL else []),
            "--add-dir", str(out), "--add-dir", str(SKILL),
            "--allowedTools", "Read", "Grep", "Glob", f"Edit(/{out}/**)"]
     try:
