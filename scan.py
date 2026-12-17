@@ -216,11 +216,8 @@ def looks_bundled(path):
     """Minified or generated: a name like app.min.js, 4.chunk.js, main.4f3a2b1c.js, or a very long line."""
     if BUNDLED_NAME.search(path.name):
         return True
-    try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            return any(len(line) > 1000 for line in f.read(50_000).splitlines())
-    except OSError:
-        return True
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        return any(len(line) > 1000 for line in f.read(50_000).splitlines())
 
 
 def review_files(repo, meta, pending=()):
@@ -231,15 +228,24 @@ def review_files(repo, meta, pending=()):
     files = meta.get("changedFiles")
     if files is None:
         files = list_files(repo)
-    keep = []
+    keep, unreadable = [], []
     for f in dict.fromkeys([*files, *pending]):
         p = Path(f)
         dirs = set(p.parts[:-1])
-        if (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
+        if not (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
                 and not any(x in p.name for x in (".test.", ".spec.", ".d.ts", "_test."))
-                and (repo / f).is_file() and (repo / f).stat().st_size < 200_000  # bigger is generated or bundled
-                and not looks_bundled(repo / f)):
+                and (repo / f).is_file() and (repo / f).stat().st_size < 200_000):  # bigger is generated or bundled
+            continue
+        try:
+            bundled = looks_bundled(repo / f)
+        except OSError:
+            unreadable.append(f)
+            continue
+        if not bundled:
             keep.append(f)
+    if unreadable:
+        say(f"AI review: {len(unreadable)} file(s) could not be read and were skipped: "
+            + ", ".join(unreadable[:5]) + (f" (+{len(unreadable) - 5} more)" if len(unreadable) > 5 else ""))
     ordered = sorted(keep, key=lambda f: (not any(h in f.lower() for h in ENTRY_HINTS), f))
     seen, deduped = set(), []
     for f in ordered:
