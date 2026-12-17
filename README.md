@@ -52,7 +52,7 @@ To get the Claude code review, choose mode 2 or 3 in question 1.
 
 ## Choosing what to scan
 
-In a terminal, the scan asks up to four questions. Type numbers separated by commas. Every list ends
+In a terminal, the scan asks a few questions. Type numbers separated by commas. Every list ends
 with **All** and **Skip (none)**; `n` also means none.
 
 1. **How should the scan run?** (Enter = 1)
@@ -60,12 +60,15 @@ with **All** and **Skip (none)**; `n` also means none.
 2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks,
    container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
    Secret scanning (gitleaks). Enter = all three.
-3. **AI code review by area** (uses tokens; asked for 2 and 3): Authentication, Authorization, Data security,
-   Endpoint, Confidentiality, Key management. Enter = all six.
-4. **Model** (only if you picked an area): machine default, sonnet or opus.
+3. **AI review depth** (asked for 2 and 3, before the areas question): 1) **Quick** - fast check: authorization,
+   data security and key management only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
+   all six areas, today's default; 3) **Custom** - choose areas and model yourself. Enter = In-Depth.
+4. **AI code review by area** (uses tokens; only asked if you picked Custom above): Authentication, Authorization,
+   Data security, Endpoint, Confidentiality, Key management. Enter = all six.
+5. **Model** (only if an area is selected; skipped for Quick, which always uses sonnet): machine default, sonnet or opus.
 
-If you pass `--no-ai`, `--types` or `--focus`, question 1 is not asked and the remaining questions
-keep their older numbering (1 to 3, Enter on the areas = none).
+If you pass `--no-ai`, `--types`, `--focus`, `--model` or `--speed`, the question(s) they answer are not
+asked, and question 1 (run mode) is skipped too once `--no-ai`, `--types` or `--focus` is given.
 
 Login, permission and data-leak problems are found only by the Claude review, not by the scanners.
 Fewer areas means a shorter, cheaper review, but problems outside those areas are not looked for.
@@ -82,6 +85,7 @@ Add these after the command (or after the path). Any option skips the question i
 | `--full` | Check the whole project, not just what changed |
 | `--types sast,sca,secrets` | Scanners to run (or `none`). Add `ai` to also review every area |
 | `--focus authn,authz,data,endpoint,confidentiality,keys` | AI review areas (or `none`) |
+| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
 | `--model sonnet` | Model for the Claude review (any name `claude` accepts) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
@@ -197,7 +201,8 @@ Then edit [`config.json`](config.json):
 | `ai_review` | `false` = no Claude review, automatic tools only |
 | `review_batch_files` | Files Claude reads per round (default 40) |
 | `review_max_passes` | Most rounds per project per run. Default `0` = no limit, every source file is read. Set a number to cap cost; files left over are read first on the next scan |
-| `review_parallel` | Rounds run at the same time (default 3). Set `1` if you hit Claude usage limits |
+| `review_parallel` | Rounds run at the same time. Default `"auto"`: scales with how many files are being reviewed (2 under 200 files, 3 under 1,000, 6 under 5,000, else 8), capped by `review_parallel_max`. Set a number to pin it (`1` if you hit Claude usage limits) |
+| `review_parallel_max` | Upper bound for `"auto"` (default 8). Raising it finishes a large repo sooner but spends the same total tokens faster, and risks per-minute rate limits |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
 New projects under `roots` are found automatically, and only projects with new commits are
