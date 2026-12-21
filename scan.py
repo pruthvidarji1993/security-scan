@@ -210,6 +210,9 @@ SERVED = {"public", "static", "assets", "wwwroot", "www", "web"}  # libs/ in her
 BUNDLED_NAME = re.compile(r"\.(min|chunk|bundle)\.|[.-][0-9a-f]{8,}\.(m?js|css)(\.map)?$", re.I)
 ENTRY_HINTS = ("route", "api", "controller", "middleware", "auth", "server", "handler", "view", "app.", "main.",
                "index.", "urls", "upload", "admin", "user", "login", "session", "db", "model")
+# Shared access-control code: a route in one pass's batch may rely on a check defined in a file another
+# pass got, so every pass is told where to look instead of guessing from the route file alone.
+AUTH_HINT_RX = re.compile(r"(?i)middlewares?|authz?|guards?|permission|rbac|\bacl\b|policy|policies")
 
 
 def looks_bundled(path):
@@ -259,8 +262,8 @@ def review_files(repo, meta, pending=()):
 def merge_parts(parts, files, executive=None):
     """One review.json from the per-pass files (written independently, possibly in parallel): verdicts
     merge, identical findings collapse, coverage adds up. `executive` overrides the joined summaries."""
-    m = {"summary": {}, "verdicts": {}, "rules": {}, "added": [], "reviewed": []}
-    seen, execs = set(), []
+    m = {"summary": {}, "verdicts": {}, "rules": {}, "added": [], "reviewed": [], "routes": []}
+    seen, seen_routes, execs = set(), set(), []
     for part in parts:
         for k in ("verdicts", "rules"):
             m[k].update(part.get(k) or {})
@@ -269,6 +272,11 @@ def merge_parts(parts, files, executive=None):
             if key not in seen:  # two passes that both followed a cross-file flow report it once
                 seen.add(key)
                 m["added"].append(a)
+        for r in part.get("routes") or []:
+            key = (r.get("method"), r.get("path"), r.get("file"))
+            if key not in seen_routes:  # each pass covers different files; a shared route (e.g. middleware) collapses
+                seen_routes.add(key)
+                m["routes"].append(r)
         m["reviewed"] += [f for f in part.get("reviewed") or [] if f in files and f not in m["reviewed"]]
         m["summary"] = part.get("summary") or m["summary"]
         e = (part.get("summary") or {}).get("executive")
@@ -514,13 +522,26 @@ def load_rules():
     return text[text.index("## 3. Verify"):text.index("## 5. Report")].strip()
 
 
-def pass_prompt(out, n, checklist, rules):
-    """Checklists/rules/focus first, pass-specific details last: the former are identical across every
-    pass of every repo in a run (and across days, until the checklist files themselves change), so they
-    form a stable prefix for Anthropic's prompt cache instead of a suffix that can never match one."""
+def cross_ref_hint(files):
+    """Files likely to hold shared access-control logic (auth middleware, guards, policies). A pass
+    reviewing a route may have the route file but not the middleware that is supposed to protect it (that
+    file went to a different pass's batch); naming these up front means the pass can go open them to
+    confirm the check actually applies, instead of judging the route in isolation or skipping the check."""
+    hits = sorted(f for f in files if AUTH_HINT_RX.search(f))
+    if not hits:
+        return ""
+    return ("\n\nFiles in this repo likely to define shared authentication/authorization checks (open "
+            "whichever apply to confirm a route or handler you are reviewing is actually covered, even "
+            "when the file is not in your list): " + ", ".join(hits[:20]) + (" ..." if len(hits) > 20 else ""))
+
+
+def pass_prompt(out, n, checklist, rules, cross_ref=""):
+    """Checklists/rules/focus/cross-ref first, pass-specific details last: the former are identical across
+    every pass of every repo in a run (and across days, until the checklist files themselves change), so
+    they form a stable prefix for Anthropic's prompt cache instead of a suffix that can never match one."""
     return (
         f"## Checklists\n\n{checklist}\n\n## Verify and write format\n\n{rules}"
-        + focus_note() +
+        + focus_note() + cross_ref +
         "\n\nApply the secure-review skill above as a security review pass for the repo in the current "
         f"directory ({SKILL}/SKILL.md has the full background if needed). Scan output is in {out}/scan.json. "
         f"This is pass {n}, a file-by-file review, not an overview: read EVERY file listed in "
@@ -564,7 +585,7 @@ def auto_parallel(n_files, cap):
 def ai_review(repo, out, cfg, files, stacks=()):
     """Review in passes of `review_batch_files` files, `review_parallel` at a time, so every file is read
     in full, not skimmed. Returns (status, files left unread)."""
-    checklist, rules = load_checklists(stacks), load_rules()
+    checklist, rules, cross_ref = load_checklists(stacks), load_rules(), cross_ref_hint(files)
     parts, left, tokens, cost, n = [], list(files), 0, 0.0, 0
     parallel = cfg["review_parallel"] if isinstance(cfg["review_parallel"], int) \
         else auto_parallel(len(files), cfg.get("review_parallel_max", 8))
@@ -584,7 +605,7 @@ def ai_review(repo, out, cfg, files, stacks=()):
             f"({max(len(left) - sum(len(b) for _, b in wave), 0)} more after this)")
         with Heartbeat(f"AI review passes {wave[0][0]}-{wave[-1][0]}"), ThreadPoolExecutor(len(wave)) as ex:
             results = list(ex.map(lambda w: claude_pass(repo, out, cfg["review_timeout_sec"],
-                                                          pass_prompt(out, w[0], checklist, rules)), wave))
+                                                          pass_prompt(out, w[0], checklist, rules, cross_ref)), wave))
         got = 0
         for (k, batch), (t, c, err) in zip(wave, results):
             tokens, cost = tokens + t, cost + c
@@ -879,11 +900,15 @@ def selftest():
         assert plan(z, {str(z): {**st[str(z)], "full_at": "2020-01-01T00:00:00"}})[0] == ("full", None)
         assert plan(t / "missing", {}) == (None, "folder not found or empty")
         m, left = merge_parts([{"summary": {"scope": "s"}, "verdicts": {"F1": 1}, "added": [{"rule": "a", "file": "x.js", "line": 1}],
-                                "reviewed": ["x.js", "evil.js"]},
+                                "reviewed": ["x.js", "evil.js"],
+                                "routes": [{"method": "GET", "path": "/a", "file": "x.js"}, {"method": "POST", "path": "/shared", "file": "mw.js"}]},
                                {"summary": {"scope": "s2"}, "verdicts": {"F1": 2}, "added": [{"rule": "b", "file": "y.js", "line": 2}],
-                                "reviewed": ["y.js"]}], ["x.js", "y.js", "z.js"])
+                                "reviewed": ["y.js"],
+                                "routes": [{"method": "POST", "path": "/b", "file": "y.js"}, {"method": "POST", "path": "/shared", "file": "mw.js"}]}],
+                              ["x.js", "y.js", "z.js"])
         assert left == ["z.js"] and m["reviewed"] == ["x.js", "y.js"] and m["verdicts"] == {"F1": 2}
         assert len(m["added"]) == 2 and "read 2 of 3" in m["summary"]["scope"] and "z.js" in m["summary"]["limitations"]
+        assert [r["path"] for r in m["routes"]] == ["/a", "/shared", "/b"], m["routes"]  # routes from every pass merge; a shared one collapses
         dup = {"file": "a.js", "line": 1, "rule": "idor"}
         m, _ = merge_parts([{"added": [dup], "summary": {"executive": "A"}, "reviewed": ["x.js"]},
                             {"added": [dup, {**dup, "line": 2}], "summary": {"executive": "B"}, "reviewed": ["y.js"]}],
@@ -941,6 +966,9 @@ def selftest():
         assert not ok and "rc=1" in why, why
     finally:
         claude_pass, shutil.which = real, real_which
+    hint = cross_ref_hint(["src/routes/orders.js", "src/middleware/auth.js", "src/policies/orderPolicy.js", "src/models/order.js"])
+    assert "middleware/auth.js" in hint and "policies/orderPolicy.js" in hint and "routes/orders.js" not in hint, hint
+    assert cross_ref_hint(["src/routes/orders.js", "src/models/order.js"]) == ""  # no auth/middleware file: nothing to hint
     assert [auto_parallel(n, 8) for n in (100, 500, 2000, 9000)] == [2, 3, 6, 8]
     assert auto_parallel(9000, 4) == 4  # cap always wins
     assert choose_speed(["--speed", "quick"]) == "quick"
