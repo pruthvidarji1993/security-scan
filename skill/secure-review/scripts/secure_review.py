@@ -1155,6 +1155,11 @@ def cmd_scan(a):
 
 # ---- report ---------------------------------------------------------------
 
+# Wording and detail a verdict may add to a finding (the report shows each one when present).
+REVIEW_FIELDS = ("title", "fix", "trace", "exploit", "who", "effort", "confidence", "risk_type", "why", "verify",
+                 "before", "after", "others", "topic")
+
+
 def merge(scan, review):
     verdicts, rules = review.get("verdicts", {}), review.get("rules", {})
     findings = []
@@ -1165,7 +1170,7 @@ def merge(scan, review):
         f = {**f, "status": v.get("status", f.get("status", "unverified")), "note": v.get("note", f.get("note", ""))}
         if v.get("severity") in SEVERITIES:
             f["severity"] = v["severity"]
-        f.update({k: v[k] for k in ("title", "fix", "trace", "exploit") if v.get(k)})  # readable wording for raw scanner output
+        f.update({k: v[k] for k in REVIEW_FIELDS if v.get(k)})  # readable wording for raw scanner output
         findings.append(f)
     findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f.get("file") or "", f.get("line") or 0))
     return findings
@@ -1211,172 +1216,12 @@ def scan_options(meta):
     return "; ".join(parts)
 
 
-def render(scan, review, findings):
-    e = lambda s: html.escape(str(s if s is not None else ""))
-    meta, summary = scan["meta"], review.get("summary", {})
-    shown = [f for f in findings if f["status"] != "false-positive"]
-    security = [f for f in shown if f.get("category", "security") == "security"]
-    other = [f for f in shown if f.get("category", "security") != "security"]
-    risk = rating(shown, bool(review))
-    gaps = "".join(f"<p>{e(g)}</p>" for g in coverage_gaps(meta, review))
-    logo = logo_uri()
-    scope_text = e(f"Changes against {meta['base']} ({len(meta['changedFiles'] or [])} files)" if meta["mode"] == "diff"
-                   else "Whole repository" if meta["mode"] == "full" else "Dependencies only")
-    sev_rows = "".join(
-        f"<tr class='sevrow sev-{k}'><td><span class='pill sev-{k}'>{k}</span></td>"
-        f"<td class='count'>{sum(f['severity'] == k for f in security)}</td><td>{e(m)}</td><td>{e(c)}</td></tr>"
-        for k, (m, c, a) in SEVERITY_MEANING.items())
-    info_rows = "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in (
-        ("Project", e(meta["project"])),
-        ("Tech stack", e(", ".join(meta["stacks"]) or "not detected")),
-        ("Branch reviewed", e((meta.get("branch") or "not a git repository") + (f" @ {meta['commit']}" if meta.get("commit") else ""))),
-        ("Scope", scope_text),
-        ("Scan options", e(scan_options(meta))),
-        ("Date", e(_fmt_date(meta["date"])))))
-    paras = lambda t: "".join(f"<p>{e(p)}</p>" for p in str(t or "").split("\n\n") if p.strip())
-    owasp_rows = "".join(
-        f"<tr><td>{k}</td><td>{v}</td><td>{n or ('-' if review or k not in AI_ONLY else 'not checked (AI review did not run)')}</td></tr>"
-        for k, v in OWASP.items() for n in [sum(f.get("owasp") == k for f in security)])
-    unmapped = sum(not f.get("owasp") for f in security)
-    mroots = mobile_roots(meta.get("projects", []))
-    in_mobile = lambda f: f.get("mobile") in MOBILE or any(
-        d == "." or (f.get("file") or "").startswith(d + "/") or f.get("file") == d for d in mroots)
-    mobile_sec = [f for f in security if in_mobile(f)]
-    mobile_rows = "".join(
-        f"<tr><td>{k}</td><td>{v}</td><td>{n or ('-' if review or k not in MOBILE_AI_ONLY else 'not checked (AI review did not run)')}</td></tr>"
-        for k, v in MOBILE.items() for n in [sum(mobile_category(f) == k for f in mobile_sec)])
-    mobile_html = (f'<h2>OWASP Mobile Top 10 (2024) coverage</h2><p class="muted">Mobile app detected. Includes rooted-device and '
-                   f'jailbreak detection (M7).</p><div class="tablewrap"><table><tr><th>ID</th><th>Category</th><th>Findings</th></tr>{mobile_rows}</table></div>'
-                   f'<p class="muted">{sum(mobile_category(f) is None for f in mobile_sec)} mobile finding(s) not mapped to a category. '
-                   f'A category with no findings was checked but is not proven secure.</p>') if mroots else ""
-    def tool_note(t):
-        if t["status"] not in ("skipped", "failed"):
-            return e(t["note"])
-        return (f"<b>Why:</b> {e(t['note'] or 'no reason recorded')}<br><b>Not covered:</b> "
-                f"{e(SKIP_IMPACT.get(t['tool'], 'The checks this tool performs were not run.'))}")
-    tool_rows = "".join(f"<tr><td>{e(t['tool'])}<br><small class='muted'>{e(TOOL_DESC.get(t['tool'], ''))}</small></td>"
-                        f"<td>{e(t['project'])}</td>"
-                        f"<td class='st-{e(t['status'])}'>{e(t['status'])}</td><td>{t['count']}</td>"
-                        f"<td>{tool_note(t)}</td></tr>" for t in scan["tools"])
-    not_run = [t for t in scan["tools"] if t["status"] in ("skipped", "failed")]
-    not_run_html = (f"<p class='warn'><b>{len(not_run)} check(s) did not run</b> ({e(', '.join(sorted({t['tool'] for t in not_run})))}). "
-                    "Their areas are not proven secure; the reason and what is missing are in the table.</p>") if not_run else ""
-    loc = lambda f: f"{f['file']}:{f['line']}" if f.get("file") and f.get("line") else (f.get("file") or "whole project (no single file)")
-
-    def cards(items):
-        groups = {}  # same issue in several places -> one card with a list of locations
-        for f in items:
-            groups.setdefault((f["source"], f.get("rule") or f["title"], f["severity"], f["status"]), []).append(f)
-        out = []
-        for g in groups.values():
-            f = g[0]
-            where = (f"<p class='loc'><code>{e(loc(f))}</code> · " if len(g) == 1 else
-                     f"<p class='loc'><b>{len(g)} locations</b> · ")
-            where += (f"{e(f['source'])} · {e(f.get('owasp') or 'unmapped')}{' · Mobile ' + mobile_category(f) if mobile_category(f) and in_mobile(f) else ''}"
-                      f"{' · ' + e(f['cwe']) if f.get('cwe') else ''} · {e(f.get('id', ''))}</p>")
-            sub = "" if len(g) == 1 else f"<details><summary>Show {len(g)} locations</summary><ul>" + "".join(
-                f"<li><code>{e(loc(x))}</code> <span class='muted'>{e(x.get('id', ''))}</span>"
-                f"{' - ' + e(x['note']) if x.get('note') and x['note'] != f.get('note') else ''}"
-                f"{'<br><small class=muted>' + e(x['detail'][:160]) + '</small>' if x.get('detail') and not x.get('line') else ''}</li>"
-                for x in g) + "</ul></details>"
-            out.append(
-                f"<article class='finding sev-{f['severity']}'><header><span class='sev'>{f['severity']}</span>"
-                f"<h4>{e(f['title'])}{f' ({len(g)})' if len(g) > 1 else ''}</h4>"
-                f"<span class='status st-{e(f['status'])}'>{e(f['status'])}</span></header>{where}{sub}"
-                f"{'<p>' + e(f['detail']) + '</p>' if f.get('detail') and len(g) == 1 else ''}"
-                f"{'<p><b>Reviewer:</b> ' + e(f['note']) + '</p>' if f.get('note') else ''}"
-                f"{'<p><b>Attack path:</b> ' + e(f['trace']) + '</p>' if f.get('trace') and len(g) == 1 else ''}"
-                f"{'<p><b>Example request:</b> <code>' + e(f['exploit']) + '</code></p>' if f.get('exploit') and len(g) == 1 else ''}"
-                f"{'<p><b>Fix:</b> ' + e(f['fix']) + '</p>' if f.get('fix') else ''}</article>")
-        return "".join(out) or "<p class='muted'>None.</p>"
-
-    routes = review.get("routes") or []
-    open_write = lambda r: r.get("auth", "none") == "none" and r.get("method", "GET").upper() not in ("GET", "HEAD", "OPTIONS")
-    route_html = ("<h2>Route inventory</h2><p class='muted'>" + f"{len(routes)} route(s) found; {sum(map(open_write, routes))} "
-                  "write route(s) with no authentication (marked). A route not listed here was not found by the review.</p>"
-                  "<div class='tablewrap'><table><tr><th>Route</th><th>Auth</th><th>Where</th><th>Note</th></tr>" + "".join(
-                      f"<tr><td><b>{e(r.get('method', '?'))}</b> {e(r.get('path', ''))}</td>"
-                      f"<td class='{'st-failed' if open_write(r) else ''}'>{e(r.get('auth', 'none'))}</td>"
-                      f"<td><code>{e(r.get('file', ''))}{':' + e(r['line']) if r.get('line') else ''}</code></td><td>{e(r.get('note', ''))}</td></tr>"
-                      for r in routes) + "</table></div>") if routes else ""
-    def fix_now(items):
-        grouped = {}
-        for f in items:
-            if f.get("category", "security") == "security" and f["severity"] in ("critical", "high") and f["status"] == "confirmed":
-                grouped.setdefault(f.get("rule") or f["title"], []).append(f)
-        out = []
-        for g in grouped.values():
-            f, places = g[0], sorted({loc(x) for x in g})
-            d = f.get("detail") or ""
-            how = f.get("fix") or ("" if f["title"][:40] == d[:40] else d[:160])
-            out.append(f"<li><span class='pill sev-{f['severity']}'>{f['severity']}</span> <b>{e(f['title'].split('. ')[0][:110])}</b>"
-                       f"{' · ' + str(len(g)) + ' places' if len(g) > 1 else ''}"
-                       f"{'<br><small>' + e(how) + '</small>' if how else ''}"
-                       f"<br><small class='muted'><code>{e(', '.join(places[:4]))}</code>{' +' + str(len(places) - 4) + ' more' if len(places) > 4 else ''}</small></li>")
-        return "<ul class='todo'>" + "".join(out) + "</ul>" if out else "<p class='muted'>No confirmed critical or high findings.</p>"
-    triage_html = "<h2>Fix now</h2>" + fix_now(shown)
-    fp = sum(f["status"] == "false-positive" for f in findings)
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Security Review - {e(meta['project'])}</title>
-<style>
-:root{{--bg:#f3f5f8;--panel:#fff;--fg:#17202b;--muted:#617080;--line:#e3e8ee;--card:#f8fafc;--crit:#c0262d;--high:#d9480f;--med:#b7791f;--low:#2b6cb0;--ok:#1a7f37;--accent:#2f6fed;
---crit-bg:#fdeceb;--high-bg:#fff1e8;--med-bg:#fff8e6;--low-bg:#ebf3fd}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#0d1117;--panel:#161b22;--fg:#e6edf3;--muted:#8b98a7;--line:#2a313a;--card:#1c222b;--crit:#ff7b72;--high:#ffa657;--med:#e3b341;--low:#79c0ff;--ok:#56d364;
---crit-bg:#2d1618;--high-bg:#2d2012;--med-bg:#2a2410;--low-bg:#12233a}}}}
-*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}}
-.top{{background:#000;color:#fff}}.top>div{{max-width:1040px;margin:0 auto;padding:20px 24px;display:flex;align-items:center;gap:24px}}.top .btn{{margin-left:auto;background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 16px;font:600 14px inherit;font-family:inherit;cursor:pointer}}.top .btn:hover{{filter:brightness(1.1)}}
-.top img{{height:76px;display:block}}.top h1{{margin:0;font-size:24px;font-weight:650;letter-spacing:.2px}}.top p{{margin:2px 0 0;color:#9fb0c3;font-size:13px}}
-.top .t{{border-left:1px solid #2a2f36;padding-left:20px}}
-main{{max-width:1040px;margin:0 auto;padding:24px 24px 64px}}
-section{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 24px;margin:16px 0;box-shadow:0 1px 2px rgba(16,24,40,.04)}}
-h2{{margin:0 0 14px;font-size:13px;letter-spacing:.8px;text-transform:uppercase;color:var(--muted);font-weight:700}}
-.muted,.loc{{color:var(--muted)}}.hero{{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}}
-.risk{{padding:6px 16px;border-radius:999px;font-weight:700;border:1px solid var(--line);background:var(--card)}}
-.risk.r-Critical{{color:var(--crit);background:var(--crit-bg);border-color:var(--crit)}}.risk.r-High{{color:var(--high);background:var(--high-bg);border-color:var(--high)}}
-.risk.r-Moderate{{color:var(--med);background:var(--med-bg);border-color:var(--med)}}.risk.r-Low{{color:var(--low);background:var(--low-bg);border-color:var(--low)}}
-table{{width:100%;border-collapse:collapse;font-size:14px}}th{{text-align:left;padding:8px 10px;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);border-bottom:1px solid var(--line)}}
-td{{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}}tr:last-child td{{border-bottom:0}}.tablewrap{{overflow-x:auto}}
-table.info th{{width:150px;text-transform:none;letter-spacing:0;font-size:14px;border-bottom:0}}
-.pill{{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}}
-.pill.sev-critical{{background:var(--crit);color:#fff}}.pill.sev-high{{background:var(--high);color:#fff}}.pill.sev-medium{{background:var(--med);color:#fff}}.pill.sev-low,.pill.sev-info{{background:var(--low);color:#fff}}
-.sevrow.sev-critical{{background:var(--crit-bg)}}.sevrow.sev-high{{background:var(--high-bg)}}.sevrow.sev-medium{{background:var(--med-bg)}}.sevrow.sev-low{{background:var(--low-bg)}}
-.sevrow td:first-child{{border-left:4px solid}}.sevrow.sev-critical td:first-child{{border-color:var(--crit)}}.sevrow.sev-high td:first-child{{border-color:var(--high)}}
-.sevrow.sev-medium td:first-child{{border-color:var(--med)}}.sevrow.sev-low td:first-child{{border-color:var(--low)}}.count{{font-size:20px;font-weight:700;width:70px}}
-.finding{{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--muted);border-radius:8px;padding:12px 16px;margin:12px 0}}
-.finding header{{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}}.finding h4{{margin:0;flex:1;font-size:15px}}.finding p{{margin:6px 0;overflow-wrap:anywhere}}
-.sev{{text-transform:uppercase;font-size:12px;font-weight:700}}.status{{font-size:12px;color:var(--muted)}}
-.finding.sev-critical{{border-left-color:var(--crit)}}.finding.sev-critical .sev{{color:var(--crit)}}.finding.sev-high{{border-left-color:var(--high)}}.finding.sev-high .sev{{color:var(--high)}}
-.finding.sev-medium{{border-left-color:var(--med)}}.finding.sev-medium .sev{{color:var(--med)}}.finding.sev-low,.finding.sev-info{{border-left-color:var(--low)}}.finding.sev-low .sev{{color:var(--low)}}
-.st-skipped{{color:var(--med)}}.warn{{background:var(--med-bg);border:1px solid var(--med);border-radius:8px;padding:8px 12px}}
-.todo{{list-style:none;padding:0;margin:0}}.todo li{{padding:12px 0;border-bottom:1px solid var(--line)}}.todo li:last-child{{border-bottom:0}}
-details{{margin:8px 0}}summary{{cursor:pointer}}.st-ran,.st-confirmed{{color:var(--ok)}}.st-failed{{color:var(--crit)}}code{{font-size:13px}}
-@page{{size:A4;margin:12mm}}
-@media print{{:root{{--bg:#fff;--panel:#fff;--fg:#17202b;--muted:#617080;--line:#e3e8ee;--card:#f8fafc;--crit:#c0262d;--high:#d9480f;--med:#b7791f;--low:#2b6cb0;--ok:#1a7f37;--crit-bg:#fdeceb;--high-bg:#fff1e8;--med-bg:#fff8e6;--low-bg:#ebf3fd}}
-*{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}.noprint{{display:none!important}}main{{padding:8px 0}}section{{box-shadow:none}}.finding,tr,li{{break-inside:avoid}}h2{{break-after:avoid}}}}
-</style></head><body>
-<header class="top"><div>{f'<img src="{logo}" alt="Zignuts Technolab">' if logo else ''}<span class="t"><h1>Code Security Review Report</h1><p><b>Prepared by: Zignuts Security Intelligence</b></p></span><button class="btn noprint" onclick="window.print()">Export as PDF</button></div></header>
-<main>
-<section><div class="hero"><h2 style="margin:0">Project overview: {e(meta['project'])}{f" ({e(', '.join(meta['stacks']))})" if meta['stacks'] else ''}</h2><span class="risk r-{e(risk.split()[0])}">Overall risk: {e(risk)}</span></div>
-<div class="tablewrap"><table class="info">{info_rows}</table></div></section>
-{f'<section style="border-left:4px solid var(--high)"><h2>Coverage warning</h2>{gaps}</section>' if gaps else ''}
-<section><h2>Findings by severity</h2>
-<div class="tablewrap"><table><tr><th>Severity</th><th>Count</th><th>What it means</th><th>What is counted here</th></tr>{sev_rows}</table></div>
-<p class="muted">Counts exclude dismissed false positives and compliance/quality notes.</p></section>
-<section><h2>Executive summary</h2>{paras(summary.get('executive')) or '<p class="muted">Not written.</p>'}</section>
-<section><h2>OWASP Top 10 (2021) coverage</h2><div class="tablewrap"><table><tr><th>ID</th><th>Category</th><th>Findings</th></tr>{owasp_rows}</table></div>
-<p class="muted">{unmapped} finding(s) not mapped to a category. A category with no findings was checked but is not proven secure; see the checks below.</p></section>
-{'<section>' + mobile_html + '</section>' if mobile_html else ''}
-{'<section>' + route_html + '</section>' if route_html else ''}
-<section><h2>Findings</h2>{cards(security)}</section>
-{'<section><h2>Compliance and quality</h2>' + cards(other) + '</section>' if other else ''}
-<section><h2>Checks run</h2>{not_run_html}<div class="tablewrap"><table><tr><th>Tool</th><th>Project</th><th>Status</th><th>Raw</th><th>Notes</th></tr>{tool_rows}
-<tr><td>AI code review</td><td>.</td><td class="st-{'ran' if review else 'skipped'}">{'ran' if review else 'skipped'}</td><td>{len(review.get('added', []))}</td><td>{'Access control, session, injection, SSRF/CSRF, platform checks the scanners cannot see' if review else 'Did not run (disabled, no source code in scope, or it failed). Access control, CSRF, session and SSRF were NOT checked: scanners cannot see them.'}</td></tr></table></div></section>
-<section>{triage_html}</section>
-<section><h2>Scope and limitations</h2>{paras(summary.get('scope'))}{paras(summary.get('limitations'))}
-<p class="muted">Static code review: the application was not run, so nothing here was tested against a live system (no runtime or network testing).</p>
-<p class="muted">{fp} scanner result(s) were reviewed and dismissed as false positives.{f" {meta['outOfScope']} pre-existing result(s) outside the changed files are excluded." if meta['outOfScope'] else ''}
-Unverified findings were not individually confirmed by a reviewer.</p></section>
-</main></body></html>"""
+def render(scan, review, findings, fixed=None, scan_number=1):
+    """The client report (layout in report_html.py, kept next to this file). `fixed` and `scan_number`
+    come from history.reconcile()/snapshot() in cmd_report when --history was given; omitted, the report
+    looks exactly as before (fresh numbering, Audit ID -01, no Fixed-since-last-scan section)."""
+    import report_html
+    return report_html.render(sys.modules[__name__], scan, review, findings, fixed, scan_number)
 
 
 # Matched against rule ids only: titles like "token stored in localStorage" are not about a literal secret.
@@ -1431,8 +1276,22 @@ def cmd_report(a):
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
     review = redact(review, secrets)
+    import report_html
+    import history
+    fixed, scan_number = [], 1
+    if a.history:
+        hist = history.load(a.history)
+        today = scan["meta"]["date"][:10]
+        shown = [f for f in merged if f["status"] != "false-positive"]
+        combined, fixed, counters = history.reconcile(
+            hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today)
+        merged = combined + [f for f in merged if f["status"] == "false-positive"]
+        scan_number = hist.get("scans", 0) + 1
+        history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
+    report_html.attach_evidence(scan["meta"]["root"], merged)  # flagged source lines, redacted with everything else
     findings = redact(merged, secrets)
-    (d / "report.html").write_text(render(scan, review, findings), encoding="utf-8")
+    fixed = redact(fixed, secrets)
+    (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
@@ -1545,7 +1404,7 @@ def cmd_selftest(_):
         scan = {"meta": {"project": "p", "date": "d", "mode": "full", "base": None, "changedFiles": None, "projects": projs,
                          "stacks": ["react-native"], "outOfScope": 0}, "tools": [], "findings": got}
         page = render(scan, {}, merge(scan, {}))
-        assert "OWASP Mobile Top 10 (2024)" in page and "Insufficient Binary Protections" in page and "Mobile M7" in page
+        assert "OWASP Mobile Top 10 (2024)" in page and "Insufficient Binary Protections" in page and "OWASP Mobile 2024" in page
         scan["meta"]["projects"] = [p for p in projs if p["path"] == "api"]
         assert "OWASP Mobile Top 10" not in render({**scan, "findings": []}, {}, []), "web-only repo must not get the mobile section"
 
@@ -1677,16 +1536,17 @@ def cmd_selftest(_):
     rep = [{**finding("semgrep", "xss", "high", "XSS"), "file": f"a{i}.js", "line": i, "id": f"F{i}", "status": "confirmed"} for i in (1, 2)]
     ex = render(scan, {"routes": [{"method": "POST", "path": "/api/x", "auth": "none", "file": "r.ts", "line": 4}]},
                 [{**merged[0], "trace": "req.body.id -> db.query", "exploit": "GET /api/orders/2"}])
-    assert "Route inventory" in ex and "1 write route(s) with no authentication" in ex and "Attack path" in ex and "GET /api/orders/2" in ex
-    assert "Branch reviewed" in page and "Tech stack" in page and "What it means" in page
-    assert "Scan options" in page and "mode: full" in page
+    assert "API routes by login check" in ex and "1 write route(s) have no authentication" in ex and "Attack path" in ex and "GET /api/orders/2" in ex
+    assert "<td>Branch</td>" in page and "<td>Technology</td>" in page and "How we rate a finding" in page
+    assert "mode: full" in page
     assert "base: origin/x (--base)" in scan_options({"mode": "diff", "base": "origin/x", "options": {"mode": "diff", "base": "origin/x", "types": "sast"}})
-    assert "<h2>Fix now</h2>" in ex and "Fix soon" not in ex and "Action</th>" not in ex and "Code Security Review Report" in ex and "window.print()" in ex and "<b>Prepared by: Zignuts Security Intelligence</b>" in ex and "Project overview: " in ex and "data:image/png" in ex
+    assert "Security Audit &amp; Code Review" in ex and "window.print()" in ex and "<b>Prepared by: Zignuts Security Intelligence</b>" in ex and "Audit ID" in ex and "data:image/png" in ex
+    assert "Security score" in ex and "Detailed findings" in ex and "Action plan and next steps" in ex and "id='f-SEC-01'" in ex and "Phase 1: Hotfix" in ex
     skipped = render({**scan, "tools": [tool("osv-scanner", ".", "skipped", "no lockfile")]}, {}, [])
     assert "Why:</b> no lockfile" in skipped and "Not covered:" in skipped and "1 check(s) did not run" in skipped
     grouped = render(scan, {}, rep)
-    assert grouped.count("<article") == 1 and "2 locations" in grouped and "a2.js:2" in grouped
-    assert "NOT checked" in grouped and "not checked (AI review did not run)" in grouped
+    assert grouped.count("<details class='finding'") == 1 and "and 1 more place(s)" in grouped and "a2.js:2" in grouped
+    assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
@@ -1733,6 +1593,54 @@ def cmd_selftest(_):
     (sg,) = norm_semgrep({"results": [{"check_id": "r", "path": "a.py", "start": {"line": 1},
                                        "extra": {"message": "m", "severity": "ERROR", "fix": "True"}}]})
     assert sg["fix"] == "", sg
+
+    import history
+    with tempfile.TemporaryDirectory() as t:  # history: new/still-open/fixed/reopened across scans
+        hp = Path(t) / "h.json"
+        a1 = {**finding("semgrep", "xss", "high", "XSS"), "file": "a.ts", "line": 3, "status": "confirmed"}
+        b1 = {**finding("semgrep", "sqli", "critical", "SQLi"), "file": "b.ts", "line": 9, "status": "confirmed"}
+        combined, fx, ctr = history.reconcile({}, [dict(a1), dict(b1)], "full", None, "2026-01-01")
+        assert {f["hist_status"] for f in combined} == {"new"} and combined[0]["did"] == "SEC-01" and combined[1]["did"] == "SEC-02" and not fx
+        h1 = history.snapshot({}, combined, [], ctr, 1, "2026-01-01")
+        history.save(hp, h1)
+
+        # scan 2, full: a.ts still has the XSS, b.ts is clean now (fixed), a new finding appears in c.ts
+        h1 = history.load(hp)
+        c1 = {**finding("semgrep", "weak-crypto", "medium", "MD5"), "file": "c.ts", "line": 1, "status": "confirmed"}
+        combined2, fx2, ctr2 = history.reconcile(h1, [dict(a1), dict(c1)], "full", None, "2026-01-08")
+        assert [f["did"] for f in combined2 if f["hist_status"] == "open"] == ["SEC-01"], combined2  # a.ts kept its id
+        assert [f["hist_status"] for f in combined2] == ["open", "new"] and combined2[1]["did"] == "SEC-03"  # counter not reused
+        assert [f["did"] for f in fx2] == ["SEC-02"] and fx2[0]["status"] == "fixed" and fx2[0]["fixed_at"] == "2026-01-08"
+        h2 = history.snapshot(h1["findings"], combined2, fx2, ctr2, 2, "2026-01-08")
+        assert h2["findings"][history.key_of(b1)]["status"] == "fixed"  # kept, so a comeback is recognised
+
+        # scan 3, diff that never touches b.ts: a prior Fixed finding there must not be reprocessed or relisted
+        combined3, fx3, _ = history.reconcile(h2, [dict(a1)], "diff", ["a.ts"], "2026-01-09")
+        assert not fx3 and {f["did"] for f in combined3} == {"SEC-01", "SEC-03"}, combined3  # a.ts reproduced, c.ts carried (out of scope); b.ts's fixed record untouched
+
+        # scan 4, diff that doesn't touch a.ts: it must be carried forward (still reported), not silently dropped
+        combined4, fx4, _ = history.reconcile(h2, [], "diff", ["z.ts"], "2026-01-10")
+        assert not fx4 and {f["did"] for f in combined4} == {"SEC-01", "SEC-03"} and all(f["hist_status"] == "open" for f in combined4)
+
+        # scan 5, diff that DOES touch a.ts and the XSS is gone there: that one finding is fixed
+        combined5, fx5, _ = history.reconcile(h2, [], "diff", ["a.ts"], "2026-01-11")
+        assert [f["did"] for f in fx5] == ["SEC-01"] and {f["did"] for f in combined5} == {"SEC-03"}  # c.ts carried, untouched
+
+        # b.ts's bug comes back: reopened, same id, not a new SEC-04
+        combined6, fx6, _ = history.reconcile(h2, [dict(b1)], "full", None, "2026-01-20")
+        assert combined6[0]["did"] == "SEC-02" and combined6[0]["hist_status"] == "reopened"
+
+    # report() picks up `did`/`hist_status` already set by reconcile instead of renumbering, shows the
+    # Since-last-scan line, the Fixed list, and a growing Audit ID
+    scan2 = {**scan, "meta": {**scan["meta"], "project": "demo", "date": "2026-01-08T00:00:00"}}
+    tracked = render(scan2, {"summary": {}}, [{**a1, "did": "SEC-01", "hist_status": "open"}], fixed=[{**b1, "did": "SEC-02", "fixed_at": "2026-01-08"}], scan_number=2)
+    assert "Scan #2 for this project" in tracked and "1 fixed" in tracked and "id='f-SEC-01'" in tracked and "DEMO-20260108-02" in tracked
+    newf = render(scan2, {"summary": {}}, [{**c1, "did": "SEC-03", "hist_status": "new"}], scan_number=2)
+    assert "NEW</span>" in newf
+    reopf = render(scan2, {"summary": {}}, [{**b1, "did": "SEC-02", "hist_status": "reopened"}], scan_number=2)
+    assert "REOPENED</span>" in reopf
+    untracked = render(scan2, {"summary": {}}, [dict(a1)])  # no history given at all: unchanged old behaviour
+    assert "Scan #" not in untracked and "DEMO-20260108-01" in untracked and "id='f-SEC-01'" in untracked
     print("selftest ok")
 
 
@@ -1755,6 +1663,8 @@ def main():
     s.add_argument("--changed-from", help="file listing the changed paths, one per line (instead of git diff)")
     r = sub.add_parser("report")
     r.add_argument("--dir", required=True)
+    r.add_argument("--history", help="path to this project's history.json (scan.py passes one); without "
+                   "it the report has no New/Still open/Fixed tracking and no Audit ID counter")
     sub.add_parser("selftest")
     a = ap.parse_args()
     {"scan": cmd_scan, "report": cmd_report, "selftest": cmd_selftest}[a.cmd](a)

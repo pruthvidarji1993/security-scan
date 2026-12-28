@@ -182,12 +182,15 @@ Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report
 
 The scanners are free. Only the Claude review costs tokens.
 
-- Claude reads your code in rounds of 40 files, 3 rounds at a time. A round takes 2-10 minutes and
-  costs about $0.30-0.50.
+- Claude reads your code in rounds of 40 files, run continuously in parallel (how many at once
+  scales with project size - see `review_parallel` below) rather than waiting for a fixed batch to
+  fully finish before starting the next one. Every file in a round is read in full up front, not
+  fetched one at a time, so a round's time goes mostly to analysis, not file access. A round takes
+  roughly 2-10 minutes and costs about $0.30-0.50.
 - A first scan of a large project can cost about $1.50-2.50. Repeat scans usually take one round.
 - If only non-code files changed (README, lockfile), Claude is not used.
-- The total AI tokens are printed at the end. Use `--no-ai`, or answer `n` to question 2, to spend
-  nothing.
+- The total AI tokens, cost and wall-clock time are printed after every round and at the end of the
+  run. Use `--no-ai`, or answer `n` to question 2, to spend nothing.
 
 ## What it checks
 
@@ -264,8 +267,9 @@ questions belong to `scan.py` / `run.sh`.
 ## Safety
 
 - It only reads your project. It never edits, commits or pulls.
-- Claude can only write into its own report folder, and ignores any instructions found inside
-  your code.
+- The Claude code review runs with no file-write tool at all - it cannot modify, create or delete
+  anything, anywhere, not even its own report files (those are written by the scan tool itself,
+  from Claude's answer). It also ignores any instructions found inside your code.
 - Passwords and keys it finds are never written into the report. Keys and passwords inside test
   folders (`tests/`, `__tests__/`, `fixtures/`, `*.test.js` and similar) are ignored.
 - `run.sh` always uses the latest version on `main`. Pin a release tag if you need it to stay

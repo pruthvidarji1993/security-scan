@@ -162,6 +162,18 @@ with it.
 }
 ```
 
+**Report detail fields (all optional, fill them for critical, high and medium findings).** On each `added`
+finding and each verdict: `who` (who can use it: Public, Any signed-in user, Admin ...), `effort` (`S` under 2h,
+`M` up to 2 days, `L` more), `risk_type` (list: Cyber, Business, Compliance, Legal), `why` (why it matters, one or
+two sentences), `verify` (how to check the fix), `before` and `after` (short code of the fix), `others` (other
+places with the same flaw), `topic` (category label such as "Access control"). Use `"category": "quality"` for
+code-quality findings (no tests, huge functions, dead code). Report-level fields, only when you saw concrete
+evidence: `top_risks` `[{"title","text","ids":["A001"]}]`, `context` `[{"name":"Customer orders","why":"home
+addresses","ids":["A001"]}]` (which sensitive data the findings put at risk), `legal` `[{"name","text"}]`,
+`strengths` `[{"title","text"}]` (controls that are done well), `chains` `[{"title","steps":[{"ref":"A001",
+"label":"IDOR"}],"goal":"Customer data"}]` (findings that combine into one attack), `manual_checks` (things the
+team must check outside the code), `roadmap`, and `summary.quality` (a short paragraph).
+
 **Pentest-style evidence (static, nothing is run).** For every critical and high finding, and every
 injection, SSRF or access-control finding, set `trace` (entry point -> each hop -> sink, with
 `file:line`) and `exploit` (the one request a tester would send; no real secrets, no destructive
