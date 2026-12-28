@@ -5,7 +5,7 @@ Per repo: deterministic scan (secure-review skill) -> best-effort AI review via
 headless `claude -p` -> HTML report. A repo is rescanned only when HEAD moved, and then only the
 commits since the last completed scan. Stdlib only. Usage: scan.py [path...] [--full] [--selftest]
 """
-import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -203,13 +203,27 @@ SRC_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".php", ".vue", 
            # templates: where XSS lives
            ".html", ".htm", ".erb", ".ejs", ".hbs", ".twig", ".jinja", ".j2", ".jsp", ".cshtml", ".razor"}
 NOT_REVIEWED = SKIP_DIRS | {"test", "tests", "__tests__", "spec", "e2e", "__mocks__", "fixtures", "migrations", "alembic", "scripts",
-                            "coverage", "out", "Pods", "bower_components", "third_party", "third-party"}
+                            "coverage", "out", "Pods", "bower_components", "third_party", "third-party",
+                            # presentational/no-logic waste, same across every stack: never carries exploitable logic
+                            "locales", "locale", "i18n", "lang", "langs", "translations", "stories", "storybook",
+                            "__snapshots__", "snapshots", "mocks", "mock", "seeds", "seed", "__generated__", "generated"}
 SERVED = {"public", "static", "assets", "wwwroot", "www", "web"}  # libs/ in here is downloaded JS; elsewhere it is app code (Nx)
 # Generated output is skipped by what the file looks like, not by folder: hand-written code lives in
 # public/, static/ and assets/ too (public/index.php, public/js/app.js).
 BUNDLED_NAME = re.compile(r"\.(min|chunk|bundle)\.|[.-][0-9a-f]{8,}\.(m?js|css)(\.map)?$", re.I)
+# Tooling/build config and story/snapshot files: config for the build system, not application logic,
+# the same way across any stack (JS/TS/Python/etc. all carry this kind of file at the repo root or near it).
+WASTE_NAME_RX = re.compile(
+    r"(?i)^(webpack\.config|vite\.config|next\.config|nuxt\.config|tailwind\.config|postcss\.config|"
+    r"jest\.config|babel\.config|rollup\.config|metro\.config|karma\.conf|gulpfile|gruntfile|"
+    r"eslint\.config|\.eslintrc|commitlint\.config|lint-staged\.config|prettier\.config|"
+    r"vitest\.config|cypress\.config|playwright\.config|capacitor\.config|tsconfig|jsconfig|"
+    r"setup-?tests?)\b|\.stories\.|\.snap\.|\.generated\.")
 ENTRY_HINTS = ("route", "api", "controller", "middleware", "auth", "server", "handler", "view", "app.", "main.",
-               "index.", "urls", "upload", "admin", "user", "login", "session", "db", "model")
+               "index.", "urls", "upload", "admin", "user", "login", "session", "db", "model",
+               # third-party/external integrations and the security-sensitive primitives they touch
+               "service", "client", "webhook", "payment", "billing", "integration", "vendor", "external",
+               "sdk", "oauth", "jwt", "token", "cookie", "csrf", "crypto", "encrypt", "password", "secret", "config")
 # Shared access-control code: a route in one pass's batch may rely on a check defined in a file another
 # pass got, so every pass is told where to look instead of guessing from the route file alone.
 AUTH_HINT_RX = re.compile(r"(?i)middlewares?|authz?|guards?|permission|rbac|\bacl\b|policy|policies")
@@ -237,6 +251,7 @@ def review_files(repo, meta, pending=()):
         dirs = set(p.parts[:-1])
         if not (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
                 and not any(x in p.name for x in (".test.", ".spec.", ".d.ts", "_test."))
+                and not WASTE_NAME_RX.search(p.name)
                 and (repo / f).is_file() and (repo / f).stat().st_size < 200_000):  # bigger is generated or bundled
             continue
         try:
@@ -674,7 +689,11 @@ def ai_review(repo, out, cfg, files, stacks=()):
                       for k, batch in labeled}
             for fut in as_completed(futures):
                 k = futures[fut]
-                t, c, err, result = fut.result()
+                try:
+                    t, c, err, result = fut.result()
+                except Exception as e:  # a pass that crashed (not just a bad response) must not lose
+                    say(f"AI review pass {k} crashed ({type(e).__name__}: {e})")  # the rest of this round
+                    continue
                 tokens, cost = tokens + t, cost + c
                 data = extract_json(result)
                 if isinstance(data, dict):
@@ -821,7 +840,7 @@ def main():
     state = load_json(STATE, {})
     rows, todo, html_reports, saved = [], [], [], []
     explicit = [Path(a).expanduser().resolve() for i, a in enumerate(sys.argv[1:], 1)
-                if not a.startswith("--") and sys.argv[i - 1] not in ("--model", "--types", "--focus")]
+                if not a.startswith("--") and sys.argv[i - 1] not in ("--model", "--types", "--focus", "--speed")]
     # `scan.py <path>`: scan exactly these; like scheduled runs, only the commits since the last
     # completed scan of that path unless --full
     for repo in explicit or configured(cfg, rows):
@@ -841,6 +860,10 @@ def main():
         try:
             res = scan_repo(repo, mode, base, day_dir, cfg, state.get(str(repo), {}).get("pending", []))
         except Exception as e:  # one bad repo must not stop the run
+            crash_dir = day_dir / repo.name
+            crash_dir.mkdir(parents=True, exist_ok=True)
+            (crash_dir / "crash.log").write_text(traceback.format_exc())
+            say(f"{repo.name}: crashed ({type(e).__name__}: {e}); traceback in {crash_dir}/crash.log")
             res = {"status": f"error: {type(e).__name__}", "mode": mode}
         if explicit and res["status"] == "scanned":
             html_reports.append((day_dir / repo.name / "report.html", res["risk"]))
