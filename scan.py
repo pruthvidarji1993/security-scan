@@ -213,8 +213,10 @@ SERVED = {"public", "static", "assets", "wwwroot", "www", "web"}  # libs/ in her
 BUNDLED_NAME = re.compile(r"\.(min|chunk|bundle)\.|[.-][0-9a-f]{8,}\.(m?js|css)(\.map)?$", re.I)
 # Tooling/build config and story/snapshot files: config for the build system, not application logic,
 # the same way across any stack (JS/TS/Python/etc. all carry this kind of file at the repo root or near it).
+# next.config is not in the list: it sets security headers, image hosts, source maps and allowed origins,
+# and references/nextjs.md asks the reviewer to check all of them.
 WASTE_NAME_RX = re.compile(
-    r"(?i)^(webpack\.config|vite\.config|next\.config|nuxt\.config|tailwind\.config|postcss\.config|"
+    r"(?i)^(webpack\.config|vite\.config|nuxt\.config|tailwind\.config|postcss\.config|"
     r"jest\.config|babel\.config|rollup\.config|metro\.config|karma\.conf|gulpfile|gruntfile|"
     r"eslint\.config|\.eslintrc|commitlint\.config|lint-staged\.config|prettier\.config|"
     r"vitest\.config|cypress\.config|playwright\.config|capacitor\.config|tsconfig|jsconfig|"
@@ -976,8 +978,8 @@ def selftest():
         assert review_files(a, {"changedFiles": None}) == []  # full mode, nothing tracked yet
         subprocess.run(["git", "-C", str(a), "add", "."], check=True)
         got = review_files(a, {"changedFiles": None})
-        assert got == ["app/main.rs", "libs/shared/auth.ts", "public/app.js", "public/index.php", "src/routes/orders.js",
-                       "next.config.js", "src/a.ts", "static/x.py", "templates/x.html"], got
+        assert got == ["app/main.rs", "libs/shared/auth.ts", "next.config.js", "public/app.js", "public/index.php",
+                       "src/routes/orders.js", "src/a.ts", "static/x.py", "templates/x.html"], got
         (a / "src/dup1.ts").write_text("identical")
         (a / "src/dup2.ts").write_text("identical")  # untracked: kept out of the "full mode" list above
         assert review_files(a, {"changedFiles": ["src/dup1.ts", "src/dup2.ts"]}) == ["src/dup1.ts"], \
