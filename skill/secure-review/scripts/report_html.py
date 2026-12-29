@@ -153,9 +153,10 @@ cards.forEach(function(c){var ok=selects.every(function(s){return !s.value||c.ge
 if(ok&&q){ok=(c.getAttribute("data-text")||"").indexOf(q)!==-1;}c.hidden=!ok;if(ok){shown+=1;}});
 if(count){count.textContent=shown+" of "+cards.length+" findings";}}
 selects.forEach(function(s){s.addEventListener("change",applyFilters);});if(search){search.addEventListener("input",applyFilters);}if(cards.length){applyFilters();}
-if(location.hash&&location.hash.indexOf("#f-")===0){var t=document.getElementById(location.hash.slice(1));if(t&&t.tagName==="DETAILS"){t.setAttribute("open","");}}
+function cardOf(id){var t=document.getElementById(id);return t&&t.closest("details.finding");}
+if(location.hash&&location.hash.indexOf("#f-")===0){var t=cardOf(location.hash.slice(1));if(t){t.setAttribute("open","");}}
 document.addEventListener("click",function(ev){var a=ev.target.closest&&ev.target.closest('a[href^="#f-"]');if(!a){return;}
-var t=document.getElementById(a.getAttribute("href").slice(1));if(t&&t.tagName==="DETAILS"){t.hidden=false;t.setAttribute("open","");}});
+var t=cardOf(a.getAttribute("href").slice(1));if(t){t.hidden=false;t.setAttribute("open","");}});
 })();
 """
 
@@ -230,7 +231,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         f["title_full"] = f["title"]
         if len(f["title"]) > 110:  # scanners join several advisories into one title; keep lists readable
             f["title"] = f["title"][:107].rsplit(" ", 1)[0].rstrip(",: ") + "..."
-        did[f.get("id")] = f["did"]
+        if f.get("id"):
+            did[f["id"]] = f["did"]
         f.setdefault("rule", "")
     by_cat = lambda c: [f for f in shown if f.get("category", "security") == c]
     security, quality = by_cat("security"), [f for f in shown if f.get("category", "security") != "security"]
@@ -302,7 +304,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         {"title": g[0]["title"].split(". ")[0][:100], "text": g[0].get("detail", "")[:200], "ids": [x["did"] for x in g[:3]]} for g in top[:5]]
     risks_html = "".join(
         f"<li><strong>{e(r.get('title'))}.</strong> {e(r.get('text', ''))} "
-        f"({', '.join(link_by(r.get('ids') or [], did, e))})</li>" for r in top_risks)
+        + (f"({', '.join(refs)})" if (refs := link_by(r.get('ids') or [], did, e)) else "") + "</li>" for r in top_risks)
     n_all = len(security)
     since_html = ""
     if tracked:
@@ -444,7 +446,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 f"data-area='{AREA.get(f.get('category', 'security'), 'Security')}' data-source='{e('AI review' if f['source'] == 'ai' else f['source'])}' data-text='{e(text)}'>"
                 f"<summary><span class='badge sev-{SEV_CLASS[f['severity']]}'>{SEV_LABEL[f['severity']]}</span><span class='fid'>{e(f['did'])}{hist_badge}</span>"
                 f"<span class='ftitle'>{e(f['title'])}{f' ({len(g)})' if many else ''}</span><span class='score' title='Effort to fix'>{e(score_lbl)}</span>"
-                f"<span class='floc'>{e(loc(f))}</span></summary><div class='finding-body'><dl>"
+                f"<span class='floc'>{e(loc(f))}</span></summary><div class='finding-body'>"
+                + "".join(f"<span id='f-{e(x['did'])}'></span>" for x in g[1:]) + "<dl>"
                 + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + f"</dl>{body}</div></details>")
 
     def options(attr, label, values):
@@ -470,8 +473,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     if chains:
         def node(s, goal=False):
             ref = s.get("ref") or ""
-            d = did.get(ref) or ref
-            head = link_by([ref], did, e)[0] if d in did.values() else e(d)
+            head = "".join(link_by([ref], did, e))
             return (f"<div class='node{' goal' if goal else ''}'><b>{head}</b>"
                     f"<span>{e(s.get('label', ''))}</span></div>")
         ch_html = "".join(
@@ -575,7 +577,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 
 
 def link_by(ids, did, e):
-    return [f"<a href='#f-{e(did.get(i, i))}'>{e(did.get(i, i))}</a>" for i in ids]
+    """Links for finding ids. An id that is not in this report (dismissed, or never existed) is left out: no dead links."""
+    known = set(did.values())
+    return [f"<a href='#f-{e(d)}'>{e(d)}</a>" for d in dict.fromkeys(did.get(i, i) for i in ids) if d in known]
 
 
 def tool_note(sr, t, e):

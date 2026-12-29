@@ -1546,6 +1546,10 @@ def cmd_selftest(_):
     assert "Why:</b> no lockfile" in skipped and "Not covered:" in skipped and "1 check(s) did not run" in skipped
     grouped = render(scan, {}, rep)
     assert grouped.count("<details class='finding'") == 1 and "and 1 more place(s)" in grouped and "a2.js:2" in grouped
+    assert "id='f-SEC-02'" in grouped, "every id in a grouped card is a link target"
+    linked = render(scan, {"top_risks": [{"title": "Gone", "ids": ["A009"]}, {"title": "Real", "ids": ["F1"]}]}, [dict(rep[0])])
+    hrefs, targets = set(re.findall(r"href=['\"]#([^'\"]+)", linked)), set(re.findall(r"id=['\"]([^'\"]+)", linked))
+    assert hrefs <= targets and "Gone.</strong>" in linked and "Gone.</strong> (" not in linked, hrefs - targets  # unknown id: no dead link
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])

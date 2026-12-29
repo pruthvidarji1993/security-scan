@@ -276,26 +276,39 @@ def review_files(repo, meta, pending=()):
     return deduped
 
 
+def remap_ids(value, ids):
+    """Replace a pass's own finding ids (A001 ...) with the merged ones, anywhere inside a report-level field."""
+    if isinstance(value, dict):
+        return {k: remap_ids(v, ids) for k, v in value.items()}
+    if isinstance(value, list):
+        return [remap_ids(v, ids) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"\bA\d{3,}\b", lambda m: ids.get(m.group(), m.group()), value)
+    return value
+
+
 def merge_parts(parts, files, executive=None):
     """One review.json from the per-pass files (written independently, possibly in parallel): verdicts
     merge, identical findings collapse, coverage adds up. `executive` overrides the joined summaries."""
     m = {"summary": {}, "verdicts": {}, "rules": {}, "added": [], "reviewed": [], "routes": []}
-    seen, seen_routes, execs = set(), set(), []
+    seen, seen_routes, execs = {}, set(), []
     for part in parts:
         for k in ("verdicts", "rules"):
             m[k].update(part.get(k) or {})
-        for a in part.get("added") or []:
+        ids = {}  # every pass numbers its findings from A001, so its own references need the merged number
+        for n, a in enumerate(part.get("added") or [], 1):
             key = (a.get("file"), a.get("line"), a.get("rule"))
             if key not in seen:  # two passes that both followed a cross-file flow report it once
-                seen.add(key)
-                m["added"].append(a)
+                seen[key] = f"A{len(m['added']) + 1:03d}"
+                m["added"].append({**a, "id": seen[key]})
+            ids[a.get("id") or f"A{n:03d}"] = seen[key]
         for r in part.get("routes") or []:
             key = (r.get("method"), r.get("path"), r.get("file"))
             if key not in seen_routes:  # each pass covers different files; a shared route (e.g. middleware) collapses
                 seen_routes.add(key)
                 m["routes"].append(r)
         for k in ("strengths", "context", "chains", "manual_checks", "roadmap", "top_risks", "legal"):  # report-level extras
-            for x in part.get(k) or []:
+            for x in remap_ids(part.get(k) or [], ids):
                 if x not in m.setdefault(k, []):
                     m[k].append(x)
         m["reviewed"] += [f for f in part.get("reviewed") or [] if f in files and f not in m["reviewed"]]
@@ -1015,6 +1028,16 @@ def selftest():
                             {"added": [dup, {**dup, "line": 2}], "summary": {"executive": "B"}, "reviewed": ["y.js"]}],
                            ["x.js", "y.js"])
         assert len(m["added"]) == 2 and m["summary"]["executive"] == "A\n\nB"  # same finding from two passes collapses
+        # each pass calls its first finding A001; after the merge a reference must still reach the right one
+        two = [{"added": [{"file": f, "line": 1, "rule": "r"}], "top_risks": [{"title": f, "ids": ["A001"]}],
+                "chains": [{"steps": [{"ref": "A001"}]}]} for f in ("orders.js", "pay.js")]
+        for _ in range(2):  # merge_parts runs again after every round: it must not change its input
+            m, _left = merge_parts(two, [])
+            by_id = {a["id"]: a["file"] for a in m["added"]}
+            assert [by_id[r["ids"][0]] for r in m["top_risks"]] == ["orders.js", "pay.js"], m
+            assert [by_id[c["steps"][0]["ref"]] for c in m["chains"]] == ["orders.js", "pay.js"], m
+        m, _ = merge_parts([{"added": [dup]}, {"added": [{**dup, "line": 5}, dup], "top_risks": [{"ids": ["A002"]}]}], [])
+        assert m["top_risks"] == [{"ids": ["A001"]}], m  # a collapsed duplicate points to the copy that was kept
         m, _ = merge_parts([{"summary": {"executive": "A"}}, {"summary": {"executive": "B"}}], [], "ALL")
         assert m["summary"]["executive"] == "ALL"
     # ai_review with a stub in place of `claude`: pass 2 fails once, is retried, and every file ends up read
