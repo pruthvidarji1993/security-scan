@@ -1269,12 +1269,35 @@ def redact(value, secrets):
     return value
 
 
+def add_anchors(root, findings):
+    """Remember the flagged line (hashed) so history can follow a finding when its line number changes."""
+    import history
+    for f in findings:
+        if f.get("file") and f.get("line") and not is_secret_finding(f):
+            line = source_line(root, f["file"], f["line"])
+            if line:
+                f["anchor"] = history.anchor(line)
+
+
+def source_line(root, file, line):
+    """One line of a project file, or None when the file or the line does not exist (or is outside the project)."""
+    root = Path(root).resolve()
+    try:
+        p = (root / file).resolve()
+        if root not in p.parents or line < 1:
+            return None
+        return p.read_text(encoding="utf-8", errors="ignore").splitlines()[line - 1]
+    except (OSError, IndexError, ValueError, TypeError):
+        return None
+
+
 def cmd_report(a):
     d = Path(a.dir).resolve()
     scan = json.loads((d / "scan.json").read_text())
     review = json.loads((d / "review.json").read_text()) if (d / "review.json").exists() else {}
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
+    add_anchors(scan["meta"]["root"], merged)
     review = redact(review, secrets)
     import report_html
     import history
@@ -1616,7 +1639,7 @@ def cmd_selftest(_):
         assert [f["hist_status"] for f in combined2] == ["open", "new"] and combined2[1]["did"] == "SEC-03"  # counter not reused
         assert [f["did"] for f in fx2] == ["SEC-02"] and fx2[0]["status"] == "fixed" and fx2[0]["fixed_at"] == "2026-01-08"
         h2 = history.snapshot(h1["findings"], combined2, fx2, ctr2, 2, "2026-01-08")
-        assert h2["findings"][history.key_of(b1)]["status"] == "fixed"  # kept, so a comeback is recognised
+        assert h2["findings"]["SEC-02"]["status"] == "fixed"  # kept, so a comeback is recognised
 
         # scan 3, diff that never touches b.ts: a prior Fixed finding there must not be reprocessed or relisted
         combined3, fx3, _ = history.reconcile(h2, [dict(a1)], "diff", ["a.ts"], "2026-01-09")
@@ -1629,6 +1652,18 @@ def cmd_selftest(_):
         # scan 5, diff that DOES touch a.ts and the XSS is gone there: that one finding is fixed
         combined5, fx5, _ = history.reconcile(h2, [], "diff", ["a.ts"], "2026-01-11")
         assert [f["did"] for f in fx5] == ["SEC-01"] and {f["did"] for f in combined5} == {"SEC-03"}  # c.ts carried, untouched
+
+        # two findings with the same rule in one file keep their own ids, also when lines move and one is fixed
+        o1 = {**finding("ai", "idor", "high", "Read any order"), "file": "o.ts", "line": 10, "status": "confirmed", "anchor": history.anchor("find(id)")}
+        o2 = {**o1, "title": "Cancel any order", "line": 90, "anchor": history.anchor("cancel(id)")}
+        both, _, ct = history.reconcile({}, [dict(o1), dict(o2)], "full", None, "2026-02-01")
+        hh = history.snapshot({}, both, [], ct, 1, "2026-02-01")
+        again, fxa, _ = history.reconcile(hh, [dict(o2), dict(o1)], "full", None, "2026-02-02")
+        assert {f["title"]: f["did"] for f in again} == {"Read any order": "SEC-01", "Cancel any order": "SEC-02"} and not fxa, again
+        moved, fxm, _ = history.reconcile(hh, [{**o2, "title": "Reworded", "line": 12}], "full", None, "2026-02-03")
+        assert moved[0]["did"] == "SEC-02" and [f["did"] for f in fxm] == ["SEC-01"], (moved, fxm)
+        old = {"findings": {history.key_of(v): v for v in h1["findings"].values()}, "counters": h1["counters"], "scans": 1}
+        assert [f["did"] for f in history.reconcile(old, [dict(a1)], "full", None, "2026-01-08")[0]] == ["SEC-01"]  # older file format
 
         # b.ts's bug comes back: reopened, same id, not a new SEC-04
         combined6, fx6, _ = history.reconcile(h2, [dict(b1)], "full", None, "2026-01-20")

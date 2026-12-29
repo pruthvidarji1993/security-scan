@@ -4,10 +4,12 @@ rerun renumbering everything. One JSON file per project (scan.py: `history/<hash
 independent of the dated `reports/<date>/<project>/` folders, which stay disposable), only written when
 `secure_review.py report --history <path>` is given one; without it, behaviour is unchanged.
 
-A finding's identity is (source, rule-or-title, file): stable across runs even though the line number
+A finding is looked up by (source, rule-or-title, file): stable across runs even though the line number
 moves and the display id is renumbered every render. Severity and status are NOT part of the key, so a
 finding that the AI review later recategorises (or that gets re-confirmed) is still "the same" finding,
-just updated.
+just updated. One file can hold several findings with the same key (two routes with the same flaw), so
+match() then pairs them one to one by the flagged code, the title and the line. Records are stored under
+their display id, which is unique; the key is not.
 """
 import hashlib
 import json
@@ -42,6 +44,31 @@ def key_of(f):
     return "\x1f".join((f.get("source") or "", f.get("rule") or f.get("title") or "", f.get("file") or ""))
 
 
+def anchor(line):
+    """Short hash of the flagged source line, to recognise it after it moved. Not reversible to the code."""
+    line = " ".join((line or "").split())
+    return hashlib.sha256(line.encode()).hexdigest()[:12] if line else None
+
+
+def match(prior, findings):
+    """{index in findings: prior record}, one to one, best pairs first."""
+    by_key, pairs = {}, []
+    for n, rec in enumerate(prior):
+        by_key.setdefault(key_of(rec), []).append(n)
+    for i, f in enumerate(findings):
+        for n in by_key.get(key_of(f), ()):
+            rec = prior[n]
+            same_code = bool(f.get("anchor")) and f["anchor"] == rec.get("anchor")
+            pairs.append((not same_code, f.get("title") != rec.get("title"), rec.get("status") == "fixed",
+                          abs((f.get("line") or 0) - (rec.get("line") or 0)), n, i))
+    out, used = {}, set()
+    for *_, n, i in sorted(pairs):
+        if i not in out and n not in used:
+            out[i] = prior[n]
+            used.add(n)
+    return out
+
+
 def covered(file, mode, changed_files):
     """Whether this run actually looked at `file`, so an absent finding can be called Fixed rather than
     just not checked this time (a diff scan only rechecks the files it touched)."""
@@ -57,13 +84,13 @@ def reconcile(hist, findings, mode, changed_files, today):
     yet). Returns (findings, fixed, counters): `findings` gets `did`/`first_seen`/`hist_status` filled in
     and has prior findings appended that were not in scope this run (carried forward, unchanged); `fixed`
     is prior findings that were in scope and did not reappear."""
-    prior, counters = hist.get("findings", {}), dict(hist.get("counters", {}))
-    seen = set()
-    for f in findings:
-        k = key_of(f)
-        seen.add(k)
-        rec = prior.get(k)
-        if rec and rec.get("did"):
+    prior = [r for r in hist.get("findings", {}).values() if r.get("did")]
+    counters = dict(hist.get("counters", {}))
+    matched = match(prior, findings)
+    seen = {r["did"] for r in matched.values()}
+    for i, f in enumerate(findings):
+        rec = matched.get(i)
+        if rec:
             f["did"], f["first_seen"] = rec["did"], rec.get("first_seen", today)
             f["hist_status"] = "reopened" if rec.get("status") == "fixed" else "open"
         else:
@@ -71,8 +98,8 @@ def reconcile(hist, findings, mode, changed_files, today):
             counters[cat] = counters.get(cat, 0) + 1
             f["did"], f["first_seen"], f["hist_status"] = f"{PREFIX.get(cat, 'SEC')}-{counters[cat]:02d}", today, "new"
     fixed, carried = [], []
-    for k, rec in prior.items():
-        if k in seen or rec.get("status") == "fixed":
+    for rec in prior:
+        if rec["did"] in seen or rec.get("status") == "fixed":
             continue
         (fixed if covered(rec.get("file"), mode, changed_files) else carried).append(rec)
     for f in carried:
@@ -84,9 +111,9 @@ def snapshot(prior, findings, fixed, counters, scans, today):
     """The history file to write after this run: this run's open findings, the ones it just fixed, and
     any already-fixed record from before that nothing here touched (kept so a finding that comes back
     later is recognised as Reopened, with its old id, not reported as brand new)."""
-    store = {k: v for k, v in prior.items() if v.get("status") == "fixed"}
+    store = {v["did"]: v for v in prior.values() if v.get("status") == "fixed" and v.get("did")}
     for f in findings:
-        store[key_of(f)] = {**{k: v for k, v in f.items() if k not in DROP}, "first_seen": f.get("first_seen", today)}
+        store[f["did"]] = {**{k: v for k, v in f.items() if k not in DROP}, "first_seen": f.get("first_seen", today)}
     for f in fixed:
-        store[key_of(f)] = {**{k: v for k, v in f.items() if k not in DROP}, "status": "fixed", "fixed_at": today}
+        store[f["did"]] = {**{k: v for k, v in f.items() if k not in DROP}, "status": "fixed", "fixed_at": today}
     return {"findings": store, "counters": counters, "scans": scans}
