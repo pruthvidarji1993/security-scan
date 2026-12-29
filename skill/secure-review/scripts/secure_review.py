@@ -694,7 +694,7 @@ def scan_osv(root, tools, recursive=True, lockfiles=()):
                           "no lockfile found (composer.lock / Podfile.lock / pubspec.lock / pom.xml / gradle.lockfile) - generate one and re-run" if no_lock else tail(err)))
         return []
     what = (["Composer, CocoaPods, pub, Maven, Gradle lockfiles"] if recursive else []) + [f"{lf} (node_modules missing)" for lf in lockfiles]
-    tools.append(tool("osv-scanner", ".", "ran", "; ".join(what), len(found)))
+    tools.append(tool("osv-scanner", ".", "ran", "; ".join(what), len(found), lockfiles=list(lockfiles)))
     return found
 
 
@@ -1345,6 +1345,46 @@ def redact(value, secrets):
     return value
 
 
+def recheck_test(scan, review):
+    """A function that says whether this run looked again for an earlier finding, so its absence means Fixed.
+    The same check must have run on that file: a scanner-only run says nothing about what the AI review found."""
+    import history
+    meta, root = scan["meta"], Path(scan["meta"]["root"])
+    mode, changed = meta["mode"], meta.get("changedFiles")
+    focus, _ = ai_run(meta, review)
+    read = set(review.get("reviewed") or [])
+
+    def tool_ran(rec):
+        file, best = rec.get("file"), None
+        rows = [t for t in scan["tools"] if t["tool"] == rec["source"]]
+        if rec["source"] == "osv-scanner" and Path(file or "").name in NODE_LOCKS:
+            # npm packages: osv-scanner reads them only without node_modules, else web-secure-verification does
+            npm = [t for t in scan["tools"] if t["tool"] == "web-secure-verification"]
+            return any(t["status"] == "ran" and file in t.get("lockfiles", ()) for t in rows) or \
+                bool(npm) and all(t["status"] == "ran" for t in npm)
+        if not file:
+            return bool(rows) and all(t["status"] == "ran" for t in rows)
+        for t in rows:  # the most specific project that holds the file decides (web/ before .)
+            proj = os.path.normpath(t["project"])
+            if proj == "." or file == proj or file.startswith(proj + "/"):
+                if best is None or len(proj) > len(best[0]):
+                    best = (proj, t)
+        return bool(best) and best[1]["status"] == "ran" and \
+            (rec.get("rule") or "").split(":")[0] not in best[1].get("skipped_rules", ())
+
+    def rechecked(rec):
+        file = rec.get("file")
+        if rec.get("source") == "gitleaks":  # deleting the line leaves the secret in git history: only a full scan can tell
+            return mode == "full" and tool_ran(rec)
+        if file and root.is_dir() and not (root / file).exists():
+            return True  # the code is gone
+        if rec.get("source") == "ai":
+            return focus == _ALL and file in read
+        return history.covered(file, mode, changed) and tool_ran(rec)
+
+    return rechecked
+
+
 def add_anchors(root, findings):
     """Remember the flagged line (hashed) so history can follow a finding when its line number changes."""
     import history
@@ -1383,7 +1423,8 @@ def cmd_report(a):
         today = scan["meta"]["date"][:10]
         shown = [f for f in merged if f["status"] != "false-positive"]
         combined, fixed, counters = history.reconcile(
-            hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today)
+            hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today,
+            recheck_test(scan, review), [f for f in merged if f["status"] == "false-positive"])
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
         history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
@@ -1758,6 +1799,33 @@ def cmd_selftest(_):
         assert moved[0]["did"] == "SEC-02" and [f["did"] for f in fxm] == ["SEC-01"], (moved, fxm)
         old = {"findings": {history.key_of(v): v for v in h1["findings"].values()}, "counters": h1["counters"], "scans": 1}
         assert [f["did"] for f in history.reconcile(old, [dict(a1)], "full", None, "2026-01-08")[0]] == ["SEC-01"]  # older file format
+
+        # Fixed only when the same check ran again on that file
+        (Path(t) / "src").mkdir()
+        (Path(t) / "src/o.ts").write_text("x\n")
+        ai = {**finding("ai", "idor", "critical", "IDOR", "src/o.ts", 1), "status": "confirmed", "did": "SEC-01"}
+        sast, leak = {**ai, "source": "semgrep", "rule": "xss"}, {**ai, "source": "gitleaks", "rule": "aws"}
+        def again(rec, tools=(), rv=None, **m):
+            meta = {"root": t, "mode": "full", "changedFiles": None, **m}
+            return recheck_test({"meta": meta, "tools": list(tools)}, rv or {})(rec)
+        read, ran = {"reviewed": ["src/o.ts"]}, [tool("semgrep", ".", "ran"), tool("gitleaks", ".", "ran")]
+        assert again(ai, ran, read) and not again(ai, ran), "an AI finding needs a new AI review"
+        assert not again(ai, ran, {"reviewed": ["other.ts"]}) and not again(ai, ran, read, ai={"focus": ["data"]})
+        assert again(sast, ran) and not again(sast, []) and not again(sast, [tool("semgrep", ".", "failed")])
+        assert not again(sast, ran, mode="diff", changedFiles=["z.ts"]) and again(sast, ran, mode="diff", changedFiles=["src/o.ts"])
+        assert again(leak, ran) and not again(leak, ran, mode="diff", changedFiles=["src/o.ts"])  # still in git history
+        assert again({**ai, "file": "deleted.ts"}, []) and not again({**leak, "file": "deleted.ts"}, [])
+        wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
+        assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
+        assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])
+        npm = {**ai, "source": "osv-scanner", "rule": "left-pad", "file": "package-lock.json"}
+        (Path(t) / "package-lock.json").write_text("{}")
+        assert again(npm, [tool("osv-scanner", ".", "ran", lockfiles=["package-lock.json"])])
+        assert again(npm, [tool("web-secure-verification", ".", "ran")]) and not again(npm, [tool("osv-scanner", ".", "ran")])
+        one = history.snapshot({}, [{**ai, "id": "A001"}], [], {"security": 1}, 1, "2026-03-01")
+        kept, fxk, _ = history.reconcile(one, [], "full", None, "2026-03-02", lambda r: False)
+        assert not fxk and kept[0]["did"] == "SEC-01" and "id" not in kept[0] and kept[0]["carried"], kept
+        assert history.reconcile(one, [], "full", None, "2026-03-02", lambda r: True, [dict(ai)])[:2] == ([], [])  # dismissed, not fixed
 
         # b.ts's bug comes back: reopened, same id, not a new SEC-04
         combined6, fx6, _ = history.reconcile(h2, [dict(b1)], "full", None, "2026-01-20")

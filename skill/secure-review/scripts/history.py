@@ -79,11 +79,13 @@ def covered(file, mode, changed_files):
     return file in changed_files
 
 
-def reconcile(hist, findings, mode, changed_files, today):
+def reconcile(hist, findings, mode, changed_files, today, rechecked=None, dismissed=()):
     """`findings`: this run's merged, non-false-positive list (severity/status/etc already set, no `did`
     yet). Returns (findings, fixed, counters): `findings` gets `did`/`first_seen`/`hist_status` filled in
     and has prior findings appended that were not in scope this run (carried forward, unchanged); `fixed`
-    is prior findings that were in scope and did not reappear."""
+    is prior findings that were in scope and did not reappear. `rechecked(record)`: whether the check that
+    found it ran again on that place; when it did not, the finding stays open. `dismissed`: this run's false
+    positives; an earlier finding that matches one is dropped, because it was never a problem to fix."""
     prior = [r for r in hist.get("findings", {}).values() if r.get("did")]
     counters = dict(hist.get("counters", {}))
     matched = match(prior, findings)
@@ -97,13 +99,18 @@ def reconcile(hist, findings, mode, changed_files, today):
             cat = f.get("category", "security")
             counters[cat] = counters.get(cat, 0) + 1
             f["did"], f["first_seen"], f["hist_status"] = f"{PREFIX.get(cat, 'SEC')}-{counters[cat]:02d}", today, "new"
+    gone = {r["did"] for r in match([r for r in prior if r["did"] not in seen], list(dismissed)).values()}
     fixed, carried = [], []
     for rec in prior:
         if rec["did"] in seen or rec.get("status") == "fixed":
             continue
-        (fixed if covered(rec.get("file"), mode, changed_files) else carried).append(rec)
-    for f in carried:
-        f["hist_status"] = "open"
+        if rec["did"] in gone:
+            continue
+        done = covered(rec.get("file"), mode, changed_files) if rechecked is None else rechecked(rec)
+        if done:
+            fixed.append(rec)
+        else:  # its F001/A001 id belongs to the earlier scan and would clash with this scan's ids
+            carried.append({**{k: v for k, v in rec.items() if k != "id"}, "hist_status": "open", "carried": True})
     return findings + carried, [{**f, "status": "fixed", "fixed_at": today} for f in fixed], counters
 
 

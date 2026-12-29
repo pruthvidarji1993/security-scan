@@ -218,6 +218,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     fixed = fixed or []
     new_n = sum(f.get("hist_status") == "new" for f in shown)
     reopened_n = sum(f.get("hist_status") == "reopened" for f in shown)
+    carried_n = sum(bool(f.get("carried")) for f in shown)
     tracked = scan_number > 1  # scan 1 has no earlier scan to compare against: every finding is trivially "new"
 
     # ---- display ids (SEC-01, QLT-01 ...), numbered in severity order (kept across scans when the
@@ -313,7 +314,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         fixed_list = "".join(f"<li>{e(f.get('title') or '')} <code>{e(loc(f))}</code> <span class='kpi-note'>fixed {e(f.get('fixed_at', ''))}</span></li>" for f in fixed)
         since_html = (f"<p class='kpi-note'>Scan #{scan_number} for this project. "
                       f"{new_n} new finding(s){f', {reopened_n} reopened' if reopened_n else ''} since the last scan"
-                      f"{f', {len(fixed)} fixed' if fixed else ''}.</p>"
+                      f"{f', {len(fixed)} fixed' if fixed else ''}"
+                      f"{f', {carried_n} open from earlier and not checked again in this scan' if carried_n else ''}.</p>"
                       + (f"<details><summary>Show {len(fixed)} fixed since last scan</summary><ul>{fixed_list}</ul></details>" if fixed else ""))
     sections.append(("summary", "Executive summary", f"""
 <div class="hero"><div><div class="hero-figure">{score}</div><div class="hero-caption">Security score (0 to 100)</div></div>
@@ -424,6 +426,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 ("OWASP Top 10:2021", e(f"{f['owasp']} {sr.OWASP.get(f['owasp'], '')}") if f.get("owasp") else "Not mapped")]
         if mroots and sr.mobile_category(f) and in_mobile(f):
             rows.append(("OWASP Mobile 2024", e(f"{sr.mobile_category(f)} {sr.MOBILE.get(sr.mobile_category(f), '')}")))
+        if f.get("carried"):
+            rows.append(("Last check", "Found in an earlier scan. This scan did not check it again, so it stays open."))
         if f.get("cwe"):
             rows.append(("CWE", e(f["cwe"])))
         rows.append(("Check ID", e(f"{f['source']}:{f['rule']}".strip(':') + (f" · {f['id']}" if f.get("id") else ""))))
