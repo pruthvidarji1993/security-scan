@@ -1411,7 +1411,8 @@ def recheck_test(scan, review):
         if rec.get("source") == "gitleaks":  # deleting the line leaves the secret in git history: only a full scan can tell
             return mode == "full" and tool_ran(rec)
         if file and root.is_dir() and not (root / file).exists():
-            return True  # the code is gone
+            # The code is gone, if it was ever there: an anchor proves that the review pointed to a real line.
+            return rec.get("source") != "ai" or bool(rec.get("anchor")) or (mode == "full" and focus == _ALL)
         if rec.get("source") == "ai":
             return focus == _ALL and file in read
         return history.covered(file, mode, changed) and tool_ran(rec)
@@ -1903,7 +1904,9 @@ def cmd_selftest(_):
         assert again(sast, ran) and not again(sast, []) and not again(sast, [tool("semgrep", ".", "failed")])
         assert not again(sast, ran, mode="diff", changedFiles=["z.ts"]) and again(sast, ran, mode="diff", changedFiles=["src/o.ts"])
         assert again(leak, ran) and not again(leak, ran, mode="diff", changedFiles=["src/o.ts"])  # still in git history
-        assert again({**ai, "file": "deleted.ts"}, []) and not again({**leak, "file": "deleted.ts"}, [])
+        assert again({**ai, "file": "deleted.ts", "anchor": "abc"}, []) and again({**sast, "file": "deleted.ts"}, [])
+        assert not again({**ai, "file": "never-existed.ts"}, []) and again({**ai, "file": "never-existed.ts"}, [], read)
+        assert not again({**leak, "file": "deleted.ts"}, [])
         wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
         assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
         assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])

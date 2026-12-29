@@ -355,8 +355,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                "Did not run (disabled, no source in scope, or it failed). Access control, CSRF, session and SSRF were NOT checked.")
     not_run = [t for t in scan["tools"] if t["status"] in ("skipped", "failed")]
     second = review.get("second_check") or {}
-    second_text = (f" A second AI pass tried to disprove {second.get('checked', 0)} of {second['total']} Critical and High findings: "
-                   f"{second.get('changed', 0)} were changed." if second.get("total") else "")
+    second_text = (f" A second AI pass tried to disprove {second.get('checked', 0)} of {second['total']} Critical and High findings "
+                   f"and changed {second.get('changed', 0)}." if second.get("total") else "")
     gaps = "".join(f"<div class='warn'><strong>Coverage warning.</strong> {e(g)}</div>" for g in sr.coverage_gaps(meta, review))
     if not_run:
         gaps += (f"<div class='warn'><strong>{len(not_run)} check(s) did not run</strong> ({e(', '.join(sorted({t['tool'] for t in not_run})))}). "
