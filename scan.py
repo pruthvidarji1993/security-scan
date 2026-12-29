@@ -538,14 +538,16 @@ def claude_pass(repo, out, timeout, prompt):
     # itself). --exclude-dynamic-system-prompt-sections moves the per-repo bits (cwd, git status) out
     # of the system prompt, so the system prompt + tool definitions are identical on every call and
     # can actually be served from Anthropic's prompt cache instead of differing every time.
-    cmd = ["claude", "-p", prompt, "--output-format", "json",
+    # The prompt goes through stdin: Linux allows about 128 KB for one argument (macOS 1 MB for all of them), and a
+    # pass with 40 files in full is often larger.
+    cmd = ["claude", "-p", "--output-format", "json",
            "--tools", "Read,Grep,Glob", "--disable-slash-commands", "--strict-mcp-config",
            "--no-session-persistence", "--setting-sources", "user", "--safe-mode",
            "--exclude-dynamic-system-prompt-sections", *(["--model", MODEL] if MODEL else []),
            "--add-dir", str(out), "--add-dir", str(SKILL),
            "--allowedTools", "Read", "Grep", "Glob"]
     try:
-        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, cwd=repo, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     except (subprocess.TimeoutExpired, OSError) as e:
         return 0, 0, type(e).__name__, None
     res = load_json_text(r.stdout)
@@ -1181,6 +1183,17 @@ def selftest():
                     assert r.get("second_check") == ({"total": 3, "checked": 0, "changed": 0} if case == "bad reply" else None), r
     finally:
         claude_pass = real
+    with tempfile.TemporaryDirectory() as t:  # a prompt above every system's argument limit still reaches `claude` in full
+        fake = Path(t) / "claude"
+        fake.write_text(f"#!{sys.executable}\nimport json, sys\np = sys.stdin.buffer.read()\n"
+                        "print(json.dumps({'result': f'{len(p)} {max(map(len, sys.argv))}'}))\n")
+        fake.chmod(0o755)
+        path, os.environ["PATH"] = os.environ["PATH"], t + os.pathsep + os.environ["PATH"]
+        try:
+            *_, err, result = claude_pass(Path(t), Path(t), 60, "é" * 1_000_000)
+        finally:
+            os.environ["PATH"] = path
+        assert err is None and int(result.split()[0]) == 2_000_000 and int(result.split()[1]) < 10_000, (err, result)
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "scan.json").write_text('{"meta": {"project": "p"}, "findings": []}')
         record_ai_run(Path(t), ["a.js", "b.js"])
