@@ -161,9 +161,10 @@ var t=cardOf(a.getAttribute("href").slice(1));if(t){t.hidden=false;t.setAttribut
 """
 
 
-def attach_evidence(root, findings, context=2, max_lines=12):
+def attach_evidence(root, findings, context=2, max_lines=12, mask=lambda text, file: text):
     """Add the flagged source lines (with a little context) to each finding, so the report shows the code.
-    Secret findings get none; cmd_report redacts literals on flagged lines afterwards as a second guard."""
+    Secret findings get none. `mask` hides secret values, because the lines around a finding can hold a password
+    that no scanner flagged; cmd_report redacts literals on flagged lines afterwards as a second guard."""
     root = Path(root).resolve()
     cache = {}
     for f in findings:
@@ -179,7 +180,8 @@ def attach_evidence(root, findings, context=2, max_lines=12):
         a, b = max(1, f["line"] - context), min(len(lines), f["line"] + context)
         if a > b:
             continue
-        code = "\n".join(l[:200] for l in lines[a - 1:b][:max_lines])
+        # masked before the lines are cut: a cut quote would hide the end of the value from the pattern
+        code = "\n".join(l[:200] for l in mask("\n".join(l[:2000] for l in lines[a - 1:b][:max_lines]), f["file"]).split("\n"))
         f["evidence"] = [{"loc": f"{f['file']}:{a}-{b}" if b > a else f"{f['file']}:{a}", "code": code}]
 
 

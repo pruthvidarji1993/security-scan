@@ -1334,6 +1334,37 @@ def secret_literals_for(line):
         return secret_literals(t, [{**finding("bandit", "B105", "low", "x"), "file": "a.py", "line": 1}])
 
 
+# Secrets in code samples, also on lines that no scanner flagged (a sample shows the lines around a finding).
+# Every repeat is bounded: a crafted or minified line must not make the match slow.
+_SECRET_NAME = (r"(?:passw(?:or)?d|passphrase|pwd|secret|token|credential|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
+                r"encryption[_\-]?key|signing[_\-]?key|account[_\-]?key|connection[_\-]?string)[\w.\-]{0,40}")
+_QUOTED_SECRET = re.compile(  # name: "value", name = 'value', "name" => "value", define('NAME', 'value')
+    rf"""(?i)({_SECRET_NAME}["'`]?\]?(?:\s{{0,9}}:\s{{0,9}}[A-Za-z]\w{{0,40}})?\s{{0,9}}(?:[:=!]{{1,3}}>?|,)\s{{0,9}})(["'`])((?:(?!\2).){{3,1000}})\2""")
+_PLAIN_SECRET = re.compile(  # NAME=value, name: value, ENV NAME value: only in config files, where a value has no quotes
+    rf"""(?i)^(\s*(?:-\s*)?(?:(?:export|ENV|ARG)\s+)?["']?[\w.\-]{{0,60}}?{_SECRET_NAME}["']?\s{{0,9}}(?:[:=]|(?<=\w)\s)\s{{0,9}})([^\s"'#][^\s#]{{2,}}.*)$""")
+_CONFIG_FILE = re.compile(r"(?i)(^|/)(\.env[^/]*|[^/]*(dockerfile|containerfile|jenkinsfile)[^/]*|"
+                          r"[^/]+\.(ya?ml|env|properties|ini|conf|cfg|toml|tfvars|sh|bash|npmrc))$")
+_TOKEN_FORMATS = re.compile(
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-]{16,}|xox[abeoprs]-[\w\-]{10,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_\w{10,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]{8,}\.eyJ[\w\-]{8,}\.[\w\-]*|"
+    r"(?<=://)[^\s:/@\"']{0,100}:[^\s/@\"']{1,200}(?=@)|^[\s\"']*[A-Za-z0-9+/]{40,}={0,2}[\s\"',;+]*$", re.M)
+# A reference to a secret, not a secret: ${DB_PASSWORD}, $TOKEN, {{ secret }}, <your-token>, true, 3600
+_REFERENCE = re.compile(r"""(?i)^(?:\$|\{\{|<|%|!|&|\*|\||>|process\.env|os\.environ|env\(|true\b|false\b|null\b|none\b|\d{1,6}$)""")
+
+
+def mask_secrets(text, file=""):
+    """Replace secret values in a piece of source code. `file` decides if values without quotes count (config files)."""
+    if not text:
+        return text
+    # words with spaces and no digit are a message ("Enter your password"), not a secret
+    prose = lambda v: " " in v and not re.search(r"\d", v)
+    text = _QUOTED_SECRET.sub(lambda m: m.group() if _REFERENCE.match(m[3]) or prose(m[3]) else f"{m[1]}{m[2]}[redacted]{m[2]}", text)
+    if _CONFIG_FILE.search(file or ""):
+        text = "\n".join(m[1] + "[redacted]" if (m := _PLAIN_SECRET.match(l)) and not _REFERENCE.match(m[2]) else l
+                         for l in text.split("\n"))
+    return _TOKEN_FORMATS.sub("[redacted]", text)
+
+
 def redact(value, secrets):
     if isinstance(value, dict):
         return {k: redact(v, secrets) for k, v in value.items()}
@@ -1428,7 +1459,11 @@ def cmd_report(a):
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
         history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
-    report_html.attach_evidence(scan["meta"]["root"], merged)  # flagged source lines, redacted with everything else
+    report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
+    for f in merged:
+        for k in ("detail", "before", "after"):  # scanners and the review quote code here too
+            if isinstance(f.get(k), str):
+                f[k] = mask_secrets(f[k], f.get("file"))
     findings = redact(merged, secrets)
     fixed = redact(fixed, secrets)
     (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
@@ -1736,6 +1771,34 @@ def cmd_selftest(_):
         assert secrets == {"secret123"}, secrets
         assert redact({"note": ["signed with 'secret123' via POST /login"]}, secrets) == \
             {"note": ["signed with '[redacted]' via POST /login"]}
+    fake = "FakePassw0rd99"  # secret values near a finding never reach the report, flagged or not
+    for file, line in (("docker-compose.yml", f"      POSTGRES_PASSWORD: {fake}"), ("docker-compose.yml", f"      - DB_PASSWORD={fake}"),
+                       (".env.production", f"API_KEY={fake}"), ("Dockerfile", f"ENV DB_PASSWORD {fake}"), ("app.properties", f"spring.datasource.password={fake}"),
+                       ("a.ts", f"const jwtSecret: string = '{fake}';"), ("a.ts", f"password: `{fake}`,"), ("a.json", f'"password": "{fake}"'),
+                       ("a.php", f"'password' => '{fake}',"), ("a.php", f"define('DB_PASSWORD', '{fake}');"), ("a.py", f"if password == '{fake}':"),
+                       ("a.js", f"connect('postgres://app:{fake}@db:5432/x')"), ("a.js", "const k = 'AKIA" + "A1B2C3D4E5F6G7H8'"),
+                       ("key.ts", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7")):
+        got = mask_secrets(line, file)
+        assert "[redacted]" in got and fake not in got and "A1B2C3D4" not in got, (file, line, got)
+    for file, line in (("a.ts", "const token = req.headers.authorization;"), ("a.ts", "password: process.env.DB_PASSWORD,"),
+                       ("docker-compose.yml", "      POSTGRES_PASSWORD: ${DB_PASSWORD}"), ("docker-compose.yml", "    image: postgres:latest"),
+                       ("a.yml", "tokenExpiry: 3600"), ("a.ts", "await this.repo.findOne({ where: { id } });"), ("a.ts", "url: 'https://api.example.com/v1'"),
+                       ("a.ts", "if (!user.password) throw new Error('x');"), ("a.ts", "passwordRequired: 'Enter your password',"), ("Dockerfile", "FROM node:latest")):
+        assert mask_secrets(line, file) == line, (file, line, mask_secrets(line, file))
+    import time
+    t0 = time.process_time()
+    for w in ("token" * 400, "secret-" * 300, "-" * 2000, "://a:" * 400, "token: a " * 220):
+        mask_secrets(w, "a.yml")
+    assert time.process_time() - t0 < 2, "a crafted line must not make the report hang"
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "docker-compose.yml").write_text(f"db:\n  image: postgres:latest\n  environment:\n    POSTGRES_PASSWORD: {fake}\n")
+        Path(t, "scan.json").write_text(json.dumps({"meta": {**scan["meta"], "root": t}, "tools": [], "findings": [
+            {**finding("iac-checks", "latest", "low", "latest tag", "docker-compose.yml", 2), "id": "F001"}]}))
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_report(argparse.Namespace(dir=t, history=None))
+        page_s = Path(t, "report.html").read_text()
+        assert fake not in page_s and "POSTGRES_PASSWORD: [redacted]" in page_s
     with tempfile.TemporaryDirectory() as t:
         d = Path(t)
         (d / "package.json").write_text('{"dependencies":{"a":"latest","b":"github:x/y","c":"^1.0.0"}}')
