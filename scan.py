@@ -757,6 +757,12 @@ def counts(out):
     return c
 
 
+def record_ai_run(out, left):
+    data = load_json(out / "scan.json", {})
+    data.setdefault("meta", {})["ai"] = {"focus": sorted(FOCUS), "unread": len(left), "model": MODEL or "machine default"}
+    (out / "scan.json").write_text(json.dumps(data, indent=1))
+
+
 def scan_repo(repo, mode, base, day_dir, cfg, pending=()):
     out = day_dir / repo.name
     out.mkdir(parents=True, exist_ok=True)
@@ -779,6 +785,8 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=()):
     else:
         say(f"AI review of {len(files)} source files, about 2-10 minutes per pass (use --no-ai to skip)")
         review, left = ai_review(repo, out, cfg, files, stacks)
+    if review == "ok":  # what the review covered, so the report never shows an area as checked when it was not
+        record_ai_run(out, left)
     history = (HERE / "history" / f"{hashlib.sha256(str(repo).encode()).hexdigest()[:16]}.json")
     history.parent.mkdir(exist_ok=True)
     r = subprocess.run(["python3", str(RUNNER), "report", "--dir", str(out), "--history", str(history)],
@@ -1075,6 +1083,11 @@ def selftest():
             assert ai_review(Path(t), out / "z", cfg, [f"h{i}.js" for i in range(6)]) == ("ok", [])
     finally:
         claude_pass = real
+    with tempfile.TemporaryDirectory() as t:
+        (Path(t) / "scan.json").write_text('{"meta": {"project": "p"}, "findings": []}')
+        record_ai_run(Path(t), ["a.js", "b.js"])
+        d = load_json(Path(t) / "scan.json", {})
+        assert d["meta"]["project"] == "p" and d["meta"]["ai"]["unread"] == 2 and d["meta"]["ai"]["focus"] == sorted(FOCUS), d
     # claude_available: missing binary, a working CLI (tokens counted), and one that errors out
     global TOKENS
     real_which = shutil.which

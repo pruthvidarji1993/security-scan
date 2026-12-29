@@ -50,7 +50,6 @@ SEVERITIES = ["critical", "high", "medium", "low", "info"]
 WSV_QUALITY = {"outdated", "hydration", "bundle", "rsc-boundary"}
 WSV_OWASP = {"npm-audit": "A06", "deprecated": "A06", "outdated": "A06", "secrets": "A07",
              "code-security": "A03", "nextjs": "A05", "source-maps": "A05", "supply-chain": "A08"}
-AI_ONLY = {"A01", "A04", "A07", "A08", "A10"}  # categories scanners barely cover; only the AI review reads the logic
 OWASP = {"A01": "Broken Access Control", "A02": "Cryptographic Failures", "A03": "Injection",
          "A04": "Insecure Design", "A05": "Security Misconfiguration",
          "A06": "Vulnerable and Outdated Components", "A07": "Identification and Authentication Failures",
@@ -63,7 +62,6 @@ MOBILE = {"M1": "Improper Credential Usage", "M2": "Inadequate Supply Chain Secu
           "M5": "Insecure Communication", "M6": "Inadequate Privacy Controls",
           "M7": "Insufficient Binary Protections (root / jailbreak detection, obfuscation, tamper checks)",
           "M8": "Security Misconfiguration", "M9": "Insecure Data Storage", "M10": "Insufficient Cryptography"}
-MOBILE_AI_ONLY = {"M1", "M3", "M4", "M6"}  # scanners barely cover these; only the AI review reads the logic
 CWE_MOBILE = {259: "M1", 321: "M1", 798: "M1", 287: "M3", 306: "M3", 862: "M3", 863: "M3", 20: "M4", 78: "M4",
               79: "M4", 89: "M4", 749: "M4", 295: "M5", 319: "M5", 359: "M6", 693: "M7", 919: "M7",
               16: "M8", 209: "M8", 489: "M8", 926: "M8", 200: "M9", 312: "M9", 530: "M9", 532: "M9", 922: "M9",
@@ -390,8 +388,9 @@ SKIP_IMPACT = {
 }
 
 
-def tool(name, project, status, note="", count=0):
-    return {"tool": name, "project": project, "status": status, "note": note, "count": count}
+def tool(name, project, status, note="", count=0, **extra):
+    """extra: `na=True` when there was nothing for the tool to check, `skipped_rules` for the parts it left out."""
+    return {"tool": name, "project": project, "status": status, "note": note, "count": count, **extra}
 
 
 # ---- normalisers (one per scanner) ----------------------------------------
@@ -564,7 +563,7 @@ def scan_wsv(root, proj, stacks, mode, tools, raw):
         return []
     found = norm_wsv(json.loads(out.read_text()), proj)
     tools.append(tool("web-secure-verification", proj, "ran", f"skipped scanners: {', '.join(sorted(skip)) or 'none'}",
-                      len(found)))
+                      len(found), skipped_rules=sorted(skip)))
     return found
 
 
@@ -574,7 +573,7 @@ def scan_bandit(root, proj, changed, tools):
         prefix = "" if proj == "." else proj + "/"
         targets = [root / f for f in changed if f.endswith(".py") and f.startswith(prefix)]
         if not targets:
-            tools.append(tool("bandit", proj, "skipped", "no changed Python files"))
+            tools.append(tool("bandit", proj, "skipped", "no changed Python files", na=True))
             return []
     # .claude/ holds this skill's own script once it is copied into the project.
     code, out, err = run([venv_bin("bandit"), "-f", "json", "-q", "-r", *targets, "-x",
@@ -942,7 +941,7 @@ def scan_iac(root, changed, tools):
         seen["dockerfile"] += 1
         scan_dockerfile_rules(text, rel, found)
     if not any(seen.values()):
-        tools.append(tool(name, ".", "skipped", "no Dockerfile, docker-compose or Terraform file found"))
+        tools.append(tool(name, ".", "skipped", "no Dockerfile, docker-compose or Terraform file found", na=True))
         return []
     tools.append(tool(name, ".", "ran",
                       f"{seen['dockerfile']} Dockerfile(s), {seen['compose']} docker-compose file(s), {seen['terraform']} Terraform file(s)",
@@ -960,7 +959,7 @@ def scan_semgrep(root, stacks, changed, tools):
     if changed is not None:
         targets = sorted(changed)
         if not targets:
-            tools.append(tool("semgrep", ".", "skipped", "no changed files"))
+            tools.append(tool("semgrep", ".", "skipped", "no changed files", na=True))
             return []
     cmd = [venv_bin("semgrep"), "scan", "--json", "--quiet", "--metrics=off", "--timeout", "20",
            "--exclude", ".claude", "--exclude", ".secure-review"]
@@ -1179,15 +1178,92 @@ def merge(scan, review):
 SERVER_STACKS = {"node-api", "next", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
 
 
+# AI review areas (scan.py --focus), with the names the report shows.
+FOCUS_AREAS = {"authn": "Authentication", "authz": "Authorization", "data": "Data security", "endpoint": "Endpoints",
+               "confidentiality": "Confidentiality", "keys": "Key management"}
+_ALL = set(FOCUS_AREAS)
+# Category -> (AI areas that must all be reviewed, scanners that check it on their own). An empty first set means
+# the AI review does not check it (known CVEs); an empty second set means scanners cannot.
+COVERAGE = {
+    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep"}), "A03": ({"data"}, {"semgrep"}),
+    "A04": (_ALL, set()), "A05": ({"keys"}, {"semgrep", "iac-checks"}),
+    "A06": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A07": ({"authn"}, set()),
+    "A08": (_ALL, set()), "A09": ({"confidentiality"}, set()), "A10": ({"endpoint"}, set()),
+    "M1": ({"authn", "keys"}, set()), "M2": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}),
+    "M3": ({"authn", "authz"}, set()), "M4": ({"data"}, set()),
+    "M5": ({"endpoint", "data"}, {"flutter-checks", "native-config-checks"}), "M6": ({"confidentiality"}, set()),
+    "M7": (set(), {"mobile-resilience"}), "M8": ({"keys"}, {"flutter-checks", "native-config-checks"}),
+    "M9": ({"data"}, {"flutter-checks"}), "M10": ({"keys"}, {"flutter-checks"}),
+}
+
+
+def ai_run(meta, review):
+    """What the AI review covered: (areas, source files left unread). Without a record (the /secure-review skill,
+    older scans) a review that exists counts as all areas."""
+    if not review:
+        return set(), 0
+    ai = meta.get("ai") or {}
+    return set(ai.get("focus") or _ALL), ai.get("unread") or 0
+
+
+def check_state(cat, meta, tools, review):
+    """(state, reason) for a category with no finding: "PASS", "PARTLY CHECKED" or "NOT CHECKED". Only what ran in
+    this scan counts, so a category that nobody looked at never reads as a pass."""
+    areas, scanners = COVERAGE[cat]
+    focus, unread = ai_run(meta, review)
+    rows = [t for t in tools if t["tool"] in scanners and not t.get("na")]
+    ran = [t for t in rows if t["status"] == "ran"]
+    missed = sorted({t["tool"] for t in rows if t["status"] != "ran"})
+    gaps = []
+    if areas & focus:
+        if areas - focus:
+            gaps.append("the AI review did not cover " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in areas - focus))
+        if unread:
+            gaps.append(f"{unread} source file(s) were not read")
+        if cat in ("A01", "M3") and no_route_list(meta, review):
+            gaps.append("there is no list of routes and their login checks")
+        if not gaps:
+            return "PASS", "Checked, nothing found. This is not proof that the area is secure."
+    elif ran and not missed:
+        return "PASS", "Checked by automated rules only, nothing found. This is not proof that the area is secure."
+    if missed:
+        gaps.append(", ".join(missed) + " did not run")
+    if areas & focus or ran:
+        return "PARTLY CHECKED", "Nothing found, but " + "; ".join(gaps) + "."
+    if missed:
+        return "NOT CHECKED", "; ".join(gaps) + "."
+    return "NOT CHECKED", ("Only the AI review can check this, and it did not cover this area in this run." if not scanners
+                           else "The checks for this area were not part of this run.")
+
+
+def no_route_list(meta, review):
+    return bool(meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"))
+
+
+def limited_review(meta, review):
+    """Plain-English list of what the AI review was told to leave out or did not reach; empty for a complete one."""
+    if not review:
+        return []
+    focus, unread = ai_run(meta, review)
+    out = []
+    if _ALL - focus:
+        out.append("The AI review covered only: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in focus)
+                   + ". Not reviewed: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a not in focus) + ".")
+    if unread:
+        out.append(f"The AI review did not read {unread} source file(s). The next scan reads them first.")
+    return out
+
+
 def coverage_gaps(meta, review):
     """Why a clean-looking report must not be read as 'secure': what the review did not cover."""
     if not review:
         return ["AI code review did not run, so this report is automated rules only. Access control, IDOR, CSRF, session and SSRF "
                 "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'."]
-    if meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"):
-        return ["The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
-                "or ownership checks was not established. Treat access control as unreviewed."]
-    return []
+    gaps = limited_review(meta, review)
+    if no_route_list(meta, review):
+        gaps.append("The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
+                "or ownership checks was not established. Treat access control as unreviewed.")
+    return gaps
 
 
 def rating(shown, reviewed=True):
@@ -1573,6 +1649,24 @@ def cmd_selftest(_):
     linked = render(scan, {"top_risks": [{"title": "Gone", "ids": ["A009"]}, {"title": "Real", "ids": ["F1"]}]}, [dict(rep[0])])
     hrefs, targets = set(re.findall(r"href=['\"]#([^'\"]+)", linked)), set(re.findall(r"id=['\"]([^'\"]+)", linked))
     assert hrefs <= targets and "Gone.</strong>" in linked and "Gone.</strong> (" not in linked, hrefs - targets  # unknown id: no dead link
+    # a category is PASS only when this run really checked it
+    m0 = {**scan["meta"], "stacks": ["node-api"]}
+    state = lambda cat, tools, rv, **m: check_state(cat, {**m0, **m}, tools, rv)[0]
+    secrets_only, sg = [tool("gitleaks", ".", "ran")], tool("semgrep", ".", "ran")
+    assert {state(k, secrets_only, {}) for k in OWASP} == {"NOT CHECKED"}
+    assert state("A03", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
+    assert state("A05", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
+    assert state("A05", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
+    full_rv = {"routes": [{"path": "/"}]}
+    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A06"}, "the AI review does not check known CVEs"
+    assert state("A01", [], {"summary": {}}) == "PARTLY CHECKED"  # no route list: access control is not a pass
+    quick = {"ai": {"focus": ["authz", "data", "keys"], "unread": 0}}
+    assert state("A07", [], full_rv, **quick) == "NOT CHECKED" and state("A01", [], full_rv, **quick) == "PARTLY CHECKED"
+    assert state("A03", [], full_rv, **quick) == "PASS"
+    assert state("A03", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
+    page_q = render({**scan, "findings": [], "meta": {**m0, **quick}}, full_rv, [])
+    assert "Not reviewed: Authentication, Endpoints, Confidentiality" in page_q and "This was a limited review" in page_q
+    assert "This was a limited review" not in render({**scan, "findings": [], "meta": m0}, full_rv, [])
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])

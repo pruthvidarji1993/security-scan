@@ -115,7 +115,7 @@ main{margin-left:264px;padding:40px 56px 80px;max-width:1180px}
 .chain .node b{display:block;font-size:.85rem}.chain .node span{font-size:.8rem;color:var(--fg-muted)}.chain .goal{border-color:var(--sev-high);background:var(--bg-alt)}
 .chain .arrow{align-self:center;color:var(--fg-muted);font-weight:700}
 .signatures{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:24px}.signature-line{border-top:1px solid var(--fg);margin-top:56px;padding-top:6px}
-.st-ran,.st-confirmed,.st-PASS{color:var(--ok)}.st-failed,.st-FAIL{color:var(--sev-high)}.st-skipped,.st-PARTIAL{color:var(--sev-medium)}
+.st-ran,.st-confirmed,.st-PASS{color:var(--ok)}.st-failed,.st-FAIL{color:var(--sev-high)}.st-skipped,.st-PARTIAL,.st-PARTLY-CHECKED,.st-NOT-CHECKED{color:var(--sev-medium)}
 .empty{color:var(--fg-muted);font-style:italic}.page-footer{margin-top:64px;padding-top:16px;border-top:1px solid var(--border);color:var(--fg-muted);font-size:.8rem}
 .finding>summary:focus-visible,.sidebar button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -299,6 +299,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
              f"<rect class='meter-fill' x='0' y='0' width='{3.2 * score:.1f}' height='12' rx='6'/></svg>")
     caption = score_verdict(score, crit, high) if reviewed else (
         "Automated checks only. The AI review did not run, so access-control flaws are not counted and this score is an upper bound.")
+    if sr.limited_review(meta, review):
+        caption += " This was a limited review, so the real score can be lower. See Scope and method."
     kpi = lambda v, l, n="": f"<div class='kpi'><div class='kpi-value'>{v}</div><div class='kpi-label'>{l}</div><div class='kpi-note'>{n}</div></div>"
     top_risks = review.get("top_risks") or [
         {"title": g[0]["title"].split(". ")[0][:100], "text": g[0].get("detail", "")[:200], "ids": [x["did"] for x in g[:3]]} for g in top[:5]]
@@ -396,7 +398,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     if mroots:
         msec = [f for f in security if in_mobile(f)]
         mrows = "".join(
-            f"<tr><td>{k}</td><td>{v}</td><td>{n or ('-' if reviewed or k not in sr.MOBILE_AI_ONLY else 'not checked (AI review did not run)')}</td></tr>"
+            f"<tr><td>{k}</td><td>{v}</td><td>{n or {'PASS': '-', 'PARTLY CHECKED': 'partly checked', 'NOT CHECKED': 'not checked'}[sr.check_state(k, meta, scan['tools'], review)[0]]}</td></tr>"
             for k, v in sr.MOBILE.items() for n in [sum(sr.mobile_category(f) == k for f in msec)])
         mobile_html = (f"<h3>OWASP Mobile Top 10 (2024) coverage</h3><p>Mobile app detected. Includes rooted-device and jailbreak detection (M7).</p>"
                        f"<div class='table-wrap'><table class='data-table'><thead><tr><th>ID</th><th>Category</th><th>Findings</th></tr></thead><tbody>{mrows}</tbody></table></div>"
@@ -528,11 +530,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
             st, note = "FAIL", f"{len(hit)} finding(s): " + ", ".join(link(f) for f in hit[:6])
         elif hit:
             st, note = "PARTIAL", f"{len(hit)} unconfirmed result(s): " + ", ".join(link(f) for f in hit[:6])
-        elif reviewed or k not in sr.AI_ONLY:
-            st, note = "PASS", "Checked, nothing found. This is not proof that the area is secure."
         else:
-            st, note = "NOT VERIFIED", "Only the AI review can check this and it did not run."
-        owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.split()[0]}'><strong>{st}</strong></td><td>{note}</td></tr>"
+            st, note = sr.check_state(k, meta, scan["tools"], review)
+        owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.replace(' ', '-')}'><strong>{st}</strong></td><td>{note}</td></tr>"
     unmapped = sum(not f.get("owasp") for f in security)
     pk = [f for f in security if f["source"] in PACKAGE_SOURCES or "npm" in f.get("rule", "") or f.get("owasp") == "A06"]
     pk_html = ("<h3>B. Packages to update</h3><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Finding</th><th scope='col'>Rating</th>"
@@ -546,7 +546,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 {''.join(f"<tr><td>{e(t['tool'])}</td><td>{e(sr.TOOL_DESC.get(t['tool'], ''))}</td><td>{e(t['status'])}, {t['count']} raw result(s)</td></tr>" for t in scan['tools'])}
 <tr><td>AI code review</td><td>{e(ai_note)}</td><td>{'ran' if reviewed else 'skipped'}</td></tr></tbody></table></div>
 {pk_html}
-<h3>C. Checklist status (OWASP Top 10, 2021)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. NOT VERIFIED: could not be checked in this run.</p>
+<h3>C. Checklist status (OWASP Top 10, 2021)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. PARTLY CHECKED: nothing found, but a part was not checked. NOT CHECKED: not part of this run.{' This scan looked only at the changed files.' if meta['mode'] == 'diff' else ''}</p>
 <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Note</th></tr></thead><tbody>{owasp_rows}</tbody></table></div>
 <p class="kpi-note">{unmapped} finding(s) are not mapped to an OWASP category.</p>
 <h3>D. All findings</h3><div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Severity</th><th scope="col">Title</th><th scope="col">Location</th><th scope="col">Effort</th></tr></thead><tbody>{all_rows}</tbody></table></div>
