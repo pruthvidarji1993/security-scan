@@ -161,8 +161,14 @@ The step passes even when findings exist; read the report in `reports/`.
 - **Confirmed**: Claude checked it and it is real. **Suspicion**: looks wrong but could not be
   proven. **Unverified**: found by a tool, not checked by Claude (for example with `--no-ai`, or when it
   is outside the AI areas you picked).
+- A finding from Claude must point to a file and line that exist, otherwise it is shown as "Needs manual test".
+  A second Claude pass then tries to disprove every confirmed Critical and High finding.
+- **New, Still open, Fixed** (from the second scan on): a finding is Fixed only when the check that found it ran again
+  on that file, or the file is gone. If this scan did not check it again, it stays open and the report says so.
+- **Checklist status:** `PASS` means the area was checked and nothing was found. `PARTLY CHECKED` and `NOT CHECKED`
+  mean that a scanner was skipped, an AI area was not selected, or some files were not read.
 - **OWASP Mobile Top 10** (mobile apps only): a second coverage table, M1-M10. A row with `-` was
-  checked and nothing was found; it is not proof the area is secure. Root / jailbreak detection is
+  checked and nothing was found; it is not proof the area is secure. Other rows say `partly checked` or `not checked`. Root / jailbreak detection is
   M7. Client-side detection can be bypassed, so a missing check is rated Low, a hint to harden
   apps that handle money, health or identity data.
 - **Checks table:** each tool has a one-line description of what it does. Look for `skipped` rows. Each one says what was not checked and why
@@ -187,6 +193,8 @@ The scanners are free. Only the Claude review costs tokens.
   fully finish before starting the next one. Every file in a round is read in full up front, not
   fetched one at a time, so a round's time goes mostly to analysis, not file access. A round takes
   roughly 2-10 minutes and costs about $0.30-0.50.
+- When there are Critical or High findings, a second check reads them again: one extra round for every 10 findings.
+  Set `review_second_check` to `false` to turn it off.
 - A first scan of a large project can cost about $1.50-2.50. Repeat scans usually take one round.
 - If only non-code files changed (README, lockfile), Claude is not used.
 - The total AI tokens, cost and wall-clock time are printed after every round and at the end of the
@@ -251,6 +259,7 @@ Then edit [`config.json`](config.json):
 | `review_parallel` | Rounds run at the same time. Default `"auto"`: scales with how many files are being reviewed (2 under 200 files, 3 under 1,000, 6 under 5,000, else 8), capped by `review_parallel_max`. Set a number to pin it (`1` if you hit Claude usage limits) |
 | `review_parallel_max` | Upper bound for `"auto"` (default 8). Raising it finishes a large repo sooner but spends the same total tokens faster, and risks per-minute rate limits |
 | `review_retry_backoff_sec` | Pause before retrying a round that wrote nothing back, e.g. during a usage-limit throttle (default 20). `0` = retry immediately |
+| `review_second_check` | A second Claude pass tries to disprove each Critical and High finding (default `true`) |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
 New projects under `roots` are found automatically, and only projects with new commits are
@@ -270,7 +279,7 @@ questions belong to `scan.py` / `run.sh`.
 - The Claude code review runs with no file-write tool at all - it cannot modify, create or delete
   anything, anywhere, not even its own report files (those are written by the scan tool itself,
   from Claude's answer). It also ignores any instructions found inside your code.
-- Passwords and keys it finds are never written into the report. Keys and passwords inside test
+- Passwords and keys it finds are masked in the report, also in the code lines around another finding. Keys and passwords inside test
   folders (`tests/`, `__tests__/`, `fixtures/`, `*.test.js` and similar) are ignored.
 - `run.sh` always uses the latest version on `main`. Pin a release tag if you need it to stay
   the same.

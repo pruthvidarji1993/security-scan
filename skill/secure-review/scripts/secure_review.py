@@ -1164,6 +1164,9 @@ def merge(scan, review):
     findings = []
     added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x}
              for n, x in enumerate(review.get("added", []), 1)]
+    for f in added:  # the model may write the line as "12" or "12-20"
+        n = re.match(r"\s*(\d+)", str(f.get("line") or ""))
+        f["line"] = int(n[1]) if n else None
     for f in scan["findings"] + added:
         v = verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}") or {}
         f = {**f, "status": v.get("status", f.get("status", "unverified")), "note": v.get("note", f.get("note", ""))}
@@ -1416,6 +1419,28 @@ def recheck_test(scan, review):
     return rechecked
 
 
+def check_locations(root, findings):
+    """No evidence, no confirmed finding: an AI finding must point to a file and a line that exist. One that does
+    not is kept, but as "Needs manual test", with the reason."""
+    if not Path(root).is_dir():
+        return
+    for f in findings:
+        if f.get("source") != "ai" or f["status"] != "confirmed" or f.get("category", "security") != "security":
+            continue
+        serious = f["severity"] in ("critical", "high")
+        if not f.get("file"):
+            problem = "The review gave no file for it." if serious else None
+        elif not f.get("line"):
+            exists = source_line(root, f["file"], 1) is not None
+            problem = f"The file {f['file']} was not found in the project." if not exists else \
+                "The review gave no line for it." if serious else None
+        else:
+            problem = None if source_line(root, f["file"], f["line"]) is not None else \
+                f"{f['file']}:{f['line']} does not exist in the project."
+        if problem:
+            f["status"], f["evidence_problem"] = "suspicion", problem + " Check it by hand before you rely on it."
+
+
 def add_anchors(root, findings):
     """Remember the flagged line (hashed) so history can follow a finding when its line number changes."""
     import history
@@ -1444,6 +1469,7 @@ def cmd_report(a):
     review = json.loads((d / "review.json").read_text()) if (d / "review.json").exists() else {}
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
+    check_locations(scan["meta"]["root"], merged)
     add_anchors(scan["meta"]["root"], merged)
     review = redact(review, secrets)
     import report_html
@@ -1889,6 +1915,17 @@ def cmd_selftest(_):
         kept, fxk, _ = history.reconcile(one, [], "full", None, "2026-03-02", lambda r: False)
         assert not fxk and kept[0]["did"] == "SEC-01" and "id" not in kept[0] and kept[0]["carried"], kept
         assert history.reconcile(one, [], "full", None, "2026-03-02", lambda r: True, [dict(ai)])[:2] == ([], [])  # dismissed, not fixed
+
+        # an AI finding without a real location is never Confirmed
+        def located(**k):
+            f = {**ai, **k}
+            check_locations(t, [f])
+            return f["status"]
+        assert located() == "confirmed" and located(file="nope.ts") == located(line=99) == located(file="../x.ts") == "suspicion"
+        assert located(file=None, line=None) == "suspicion" and located(file=None, line=None, severity="low") == "confirmed"
+        assert located(line=None) == "suspicion" and located(line=None, severity="medium") == "confirmed"
+        assert located(category="compliance", file=None, line=None) == "confirmed"  # "no privacy policy" has no line
+        assert [f["line"] for f in merge({"findings": []}, {"added": [{**ai, "line": "12-20"}, {**ai, "line": "x"}]})] in ([None, 12], [12, None])
 
         # b.ts's bug comes back: reopened, same id, not a new SEC-04
         combined6, fx6, _ = history.reconcile(h2, [dict(b1)], "full", None, "2026-01-20")

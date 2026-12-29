@@ -354,6 +354,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     ai_note = ("Access control, session, injection, SSRF/CSRF and platform checks that scanners cannot see" if reviewed else
                "Did not run (disabled, no source in scope, or it failed). Access control, CSRF, session and SSRF were NOT checked.")
     not_run = [t for t in scan["tools"] if t["status"] in ("skipped", "failed")]
+    second = review.get("second_check") or {}
+    second_text = (f" A second AI pass tried to disprove {second.get('checked', 0)} of {second['total']} Critical and High findings: "
+                   f"{second.get('changed', 0)} were changed." if second.get("total") else "")
     gaps = "".join(f"<div class='warn'><strong>Coverage warning.</strong> {e(g)}</div>" for g in sr.coverage_gaps(meta, review))
     if not_run:
         gaps += (f"<div class='warn'><strong>{len(not_run)} check(s) did not run</strong> ({e(', '.join(sorted({t['tool'] for t in not_run})))}). "
@@ -368,7 +371,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 <tr><td>Project</td><td>{e(meta['project'])} ({e(', '.join(meta['stacks']) or 'stack not detected')})</td></tr>
 <tr><td>Branch</td><td>{e((meta.get('branch') or 'not a git repository') + (f" ({meta['commit']})" if meta.get('commit') else ''))}</td></tr>
 <tr><td>Scope</td><td>{e(scope_text)}. {e(sr.scan_options(meta))}.</td></tr>
-<tr><td>Method</td><td>Static review. Automated scanners plus {'an AI code review that reads the files one by one and checks every finding' if reviewed else 'no AI review in this run'}. The application was not run and no live system was tested.</td></tr>
+<tr><td>Method</td><td>Static review. Automated scanners plus {'an AI code review that reads the files one by one and checks every finding' if reviewed else 'no AI review in this run'}. The application was not run and no live system was tested.{e(second_text)}</td></tr>
 <tr><td>Date</td><td>{e(sr._fmt_date(meta['date']))}</td></tr>
 <tr><td>Not included</td><td>Live servers, cloud accounts, database content, DNS, web server settings, load tests and design review.</td></tr></tbody></table></div>
 <h3>How we rate a finding</h3><p>We look at two things: how easy the attack is, and how bad the result is.</p>
@@ -434,6 +437,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
             rows.append(("CWE", e(f["cwe"])))
         rows.append(("Check ID", e(f"{f['source']}:{f['rule']}".strip(':') + (f" · {f['id']}" if f.get("id") else ""))))
         evidence = "".join(f"<p class='evloc'>{e(x['loc'])}</p><pre><code>{e(x['code'])}</code></pre>" for x in f.get("evidence") or [])
+        evidence += f"<p><strong>Not confirmed:</strong> {e(f['evidence_problem'])}</p>" if f.get("evidence_problem") else ""
         evidence += f"<p><strong>Attack path:</strong> {e(f['trace'])}</p>" if f.get("trace") else ""
         fixbox = ""
         if f.get("before") or f.get("after"):

@@ -18,7 +18,7 @@ from pathlib import Path
 PREFIX = {"security": "SEC", "quality": "QLT", "compliance": "CMP"}
 # Dropped when writing a finding into history: either regenerated every render (evidence/did text) or
 # meaningful only for this run (carried/fixed_at), not something to replay into a future run.
-DROP = {"evidence", "hist_status", "carried"}
+DROP = {"evidence", "evidence_problem", "hist_status", "carried"}
 
 
 def path_for(base_dir, project):
