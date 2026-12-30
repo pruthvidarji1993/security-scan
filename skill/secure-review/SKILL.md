@@ -56,11 +56,16 @@ The scan never aborts on one broken tool: a tool that cannot install or crashes 
 gitleaks. List every `failed`/`skipped` tool under `limitations`.
 
 If a JS project shows `node_modules missing`, **do not install dependencies
-yourself** - install scripts run arbitrary code. Its dependency CVEs are still
-read from the lockfile by osv-scanner; the JS code checks are not. Tell the
-developer, continue with the other tools, and list it under limitations.
+yourself** - install scripts run arbitrary code. With a lockfile, osv-scanner still
+reads its dependency CVEs; without one they are **not checked at all** (the tool
+list shows `osv-scanner skipped`). The JS code checks do not run either way. Tell the
+developer which of the two it is, and list it under limitations.
 
 ## 2. AI review - what scanners miss
+
+**First, describe the business.** Write `<out>/review.json` containing `{"profile": {...}}`, in the JSON shape
+shown by `PROMPT` in `scripts/business.py` (use the shape and its rules; its "reply with ONLY this JSON" line is for
+the unattended runner). Add the other keys to the same file later.
 
 Load only the checklists for the detected stacks (`references/` next to this
 file):
@@ -72,7 +77,7 @@ file):
 | always                                   | `references/quality.md`          |
 | `vue`, `nuxt`                            | `references/vue.md`              |
 | `angular`                                | `references/angular.md`          |
-| the code imports an ORM or database client, runs SQL, or has models or migrations | `references/database.md` |
+| any of: an ORM or database client is imported, SQL is run, or there are models or migrations | `references/database.md` |
 | `react` (any React app, also loaded for Next.js) | `references/react.md` |
 | `next`                                   | `references/nextjs.md`           |
 | `node-api`, `next` (route handlers, server actions); a bare `node` (no server framework found) does not load it | `references/node-api.md` |
@@ -106,10 +111,10 @@ stack-specific checks were not available.
   it, and severity. Read entry points first (routes, API handlers, middleware,
   auth, config) - do not read the whole repo.
 
-**Business and compliance.** First describe the business and put it under `"profile"` in `review.json`, in the
-shape shown by `PROMPT` in `scripts/business.py`. After the code review, run
-`python3 <skill dir>/scripts/compliance.py <out>/review.json` to print the rules and checks that apply, follow
-`references/compliance.md`, and put its JSON under `"compliance"`.
+**Compliance, after the code review.** Run
+`python3 <skill dir>/scripts/compliance.py <out>/review.json`. It adds the repo's `.security-scan.json` (if any) to
+the profile and prints the rules and checks that apply. Follow `references/compliance.md` and put its JSON under
+`"compliance"`. Answer every printed id; if none is answered the report says compliance was not assessed.
 
 ## 3. Verify - every finding, before it is reported
 
@@ -157,6 +162,8 @@ with it.
 
 ```json
 {
+  "profile": { "product": { "value": "...", "status": "known", "evidence": "README.md" }, "countries": [], "signals": {} },
+  "compliance": { "checks": [ { "id": "P1", "status": "fail", "evidence": "signup.tsx:40 ...", "fix": "...", "findings": ["A001"] } ] },
   "summary": {
     "executive": "3-6 sentences for a non-technical client: overall posture, the most serious risks in business terms, what to do first. Blank line between paragraphs.",
     "scope": "What was reviewed: mode, stacks, projects.",
@@ -180,6 +187,9 @@ with it.
 }
 ```
 
+`added` findings are numbered `A001`, `A002`, ... in the order you list them; use those ids in `findings`, `ids` and
+`ref`. A verdict's `note` is printed to the client under "Why it matters", so write it for them.
+
 **Report detail fields (all optional, fill them for critical, high and medium findings).** On each `added`
 finding and each verdict: `who` (who can use it: Public, Any signed-in user, Admin ...), `effort` (`S` under 2h,
 `M` up to 2 days, `L` more), `risk_type` (list: Cyber, Business, Compliance, Legal), `why` (why it matters, one or
@@ -201,10 +211,10 @@ routes with `auth: none`. Check the auth and session items in `general.md` again
 the file:line (or report the control as missing). This is code review: the report states that no
 runtime testing was done.
 
-The report is branded (logo from `assets/logo.png`, embedded) and lists, in order: project overview, findings by
-severity, executive summary, OWASP coverage, route inventory, findings, checks run (why a tool was
-skipped and what it leaves unchecked), then a *Fix now* list (confirmed critical/high only, same-rule
-findings grouped). Give every verdict a short plain-English `title` and a concrete `fix` so that list reads well.
+The report is branded (logo from `assets/logo.png`, embedded) and has, in order: executive summary, risk context,
+compliance, scope and method, project snapshot, detailed findings, how the findings connect, compliance and code
+quality, what is done well, action plan, appendices. A section with nothing to show is left out. Give every verdict
+a short plain-English `title` and a concrete `fix` so the action plan reads well.
 
 A verdict may set `title`, `fix`, `trace` and `exploit` when the scanner's raw wording is unclear or has no fix.
 `status` is `confirmed`, `suspicion` or `false-positive`; findings with no
@@ -234,8 +244,9 @@ prints the developer list.
 ## 6. Reply
 
 - Overall risk and counts by severity.
+- The compliance result, the rules marked "Please confirm", and every `WARNING` line the report step printed.
 - The developer list: `[SEVERITY] file:line - issue - fix` for confirmed
-  findings, then suspicions labelled as such. In `diff` mode note that
+  findings, then suspicions labelled as such. Compliance and quality findings are tagged. In `diff` mode note that
   pre-existing findings outside the diff are excluded and not blocking.
 - Tools that were skipped or failed, with the reason.
 - The report path.

@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 SKILL = HERE / "skill" / "secure-review"
 RUNNER = SKILL / "scripts" / "secure_review.py"
 sys.path.insert(0, str(SKILL / "scripts"))
-import business, combined, compliance, report_html  # noqa: E402  (they live with the skill, which also runs without this file)
+import business, combined, compliance, report_html, verify_report  # noqa: E402  (they live with the skill, which also runs without this file)
 import secure_review  # noqa: E402
 STATE = HERE / "state.json"
 SKIP_DIRS = {"node_modules", ".venv", "venv", "vendor", ".next", "dist", "build", "out", ".nuxt", ".output",
@@ -115,14 +115,14 @@ def load_json_text(text):
     try:
         d = json.loads(text)
         return d if isinstance(d, dict) else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
 
 
 def load_json(path, default):
     try:
         return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -265,6 +265,24 @@ def full_due(repo, entry, current, every_days):
         say(f"{repo.name}: last full scan was {age} days ago; doing a full scan this time")
         return True
     return False
+
+
+def usable_state(repo, entry, target, gating):
+    """The last-scan record, or {} when it must not be built on. It is kept per repo but the findings history per
+    branch, so a scan of another branch starts in full. So does a record of a scan where a scanner failed, or that
+    was followed by (or was itself) a scan of other code than the recorded commit. A --fail-on run also starts in
+    full when an old record does not say whether anything failed."""
+    name = lambda b: str(b).removeprefix("origin/")
+    if target and entry.get("branch") and name(entry["branch"]) != name(target["name"]):
+        return {}
+    if entry.get("failed") or entry.get("stale") or gating and entry and "failed" not in entry:
+        return {}
+    return entry
+
+
+def uncommitted(repo):
+    """Tracked files changed since the last commit. Untracked files are left out: they are often build output."""
+    return bool(git(repo, "--no-optional-locks", "status", "--porcelain", "-uno")[1])
 
 
 def plan(repo, state, ai=True, full_every_days=30, tip=None):
@@ -703,7 +721,7 @@ def choose_speed(argv):
     tty = tty_in()
     if not tty:
         return "custom"
-    print("\nAI review depth?\n"
+    print(f"\n{q(2)} - AI review depth?\n"
           "  1) Quick     fast check: authz/data/keys/compliance only, diff-only (no periodic full re-scan)\n"
           "  2) In-Depth  all seven areas, including compliance (current default)\n"
           "  3) Custom    choose areas and model yourself", file=sys.stderr)
@@ -901,9 +919,13 @@ def focus_note():
 def serious_findings(out, merged):
     """The confirmed Critical and High findings, from the AI review and from scanner results it confirmed."""
     scan = {f.get("id"): f for f in load_json(out / "scan.json", {}).get("findings", [])}
-    rows = [{**a, "id": a["id"]} for a in merged["added"] if a.get("status", "confirmed") == "confirmed"]
-    rows += [{**scan[i], **v, "id": i} for i, v in merged["verdicts"].items()
-             if i in scan and isinstance(v, dict) and v.get("status") == "confirmed"]
+    status, severity = secure_review.status_word, secure_review.severity_word
+    rows = [{**a, "severity": severity(a.get("severity"))} for a in merged["added"]
+            if status(a.get("status", "confirmed")) == "confirmed"]
+    for i, v in merged["verdicts"].items():
+        if i in scan and isinstance(v, dict) and status(v.get("status")) == "confirmed":
+            was = severity(scan[i].get("severity"))
+            rows.append({**scan[i], **v, "id": i, "severity": severity(v.get("severity"), was, was)})
     keep = ("id", "rule", "severity", "title", "file", "line", "detail", "trace", "exploit", "note")
     return [{k: r[k] for k in keep if r.get(k)} for r in rows
             if r.get("severity") in ("critical", "high") and not r.get("second_checked")]
@@ -950,8 +972,11 @@ def second_check(repo, out, cfg, merged, parallel):
                 continue
             for f in futures[fut]:
                 v = got.get(f["id"])
-                if isinstance(v, dict) and v.get("status") in ("confirmed", "suspicion", "false-positive"):
-                    checks[f["id"]] = {k: v[k] for k in ("status", "severity", "note") if isinstance(v.get(k), str) and v[k]}
+                status = secure_review.status_word(v.get("status")) if isinstance(v, dict) else "unverified"
+                if status != "unverified":
+                    checks[f["id"]] = {"status": status, **{k: v[k] for k in ("note",) if isinstance(v.get(k), str) and v[k]}}
+                    if secure_review.known_severity(v.get("severity")):
+                        checks[f["id"]]["severity"] = secure_review.known_severity(v["severity"])
     before = {f["id"]: f["severity"] for f in todo}
     changed = sum(v["status"] != "confirmed" or v.get("severity", before[i]) != before[i] for i, v in checks.items())
     return checks, {"total": len(todo), "checked": len(checks), "changed": changed}, tokens, cost
@@ -1033,7 +1058,7 @@ def compliance_pass(repo, out, cfg, profile):
     )
     t, c, err, result = claude_pass(repo, out, cfg["review_timeout_sec"], prompt)
     data = extract_json(result)
-    if not (isinstance(data, dict) and data.get("checks")):
+    if not compliance.answers(data):
         say(f"compliance pass returned no usable JSON ({err or 'unparseable output'}); the report says it was not assessed")
         data = None
     return data, t, c
@@ -1098,6 +1123,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
                 tokens, cost = tokens + t, cost + c
                 data = extract_json(result)
                 if isinstance(data, dict):
+                    data = secure_review.tidy(data)
                     # every file in the batch was handed to the model in full; count it reviewed
                     # regardless of what the model's own `reviewed` list says, so an incomplete
                     # self-report never triggers a needless retry of a file already seen in full
@@ -1259,7 +1285,7 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="
     elif review != "ok":  # nothing verified, so "No confirmed issues" would be misleading
         risk = f"UNVERIFIED (scanner only): {sum(c.values())} raw findings"
     return {"status": "scanned", "mode": mode, "review": review, "risk": risk, "counts": c, "left": left,
-            "failed": failed}
+            "failed": failed, "tooBig": big}
 
 
 def main():
@@ -1355,8 +1381,9 @@ def main():
             if not target:
                 rows.append((repo.name, f"branch not found: {cfg['branch']}", "", "", ""))
                 continue
-        p, extra = plan(repo, {} if "--full" in sys.argv else state, cfg["ai_review"], cfg["full_scan_every_days"],
-                        target["sha"] if target else None)
+        known = usable_state(repo, state.get(str(repo), {}), target, bool(fail_on))
+        p, extra = plan(repo, {} if "--full" in sys.argv else {str(repo): known}, cfg["ai_review"],
+                        cfg["full_scan_every_days"], target["sha"] if target else None)
         if p is None:
             rows.append((repo.name, extra, "", "", ""))
             if fail_on and extra.startswith("unchanged"):  # not scanned again: its open findings still count
@@ -1366,7 +1393,9 @@ def main():
                     problems.append(f"{repo.name}: {len(entry['pending'])} file(s) were never read by the AI review")
                 if entry.get("failed"):
                     problems.append(f"{repo.name}: {', '.join(entry['failed'])} failed in the last scan; run with --full")
-                if target and target["sha"] == target["head"] and git(repo, "status", "--porcelain")[1]:
+                if entry.get("tooBig"):
+                    problems.append(f"{repo.name}: {len(entry['tooBig'])} file(s) are too large for the AI review")
+                if target and target["sha"] == target["head"] and git(repo, "--no-optional-locks", "status", "--porcelain")[1]:
                     problems.append(f"{repo.name}: uncommitted changes were not checked; run with --full")
             elif fail_on:
                 problems.append(f"{repo.name}: {extra}")
@@ -1412,6 +1441,8 @@ def main():
                     problems.append(f"{repo.name}: {len(res['left'])} file(s) were not read by the AI review")
                 if res.get("failed"):
                     problems.append(f"{repo.name}: {', '.join(res['failed'])} failed")
+                if res.get("tooBig"):
+                    problems.append(f"{repo.name}: {len(res['tooBig'])} file(s) are too large for the AI review")
         if res["status"] == "scanned":
             reports[repo] = day_dir / names[repo] / "report.html"
         if explicit and res["status"] == "scanned":
@@ -1424,12 +1455,19 @@ def main():
             now, prev = datetime.now().isoformat(timespec="seconds"), state.get(str(repo), {})
             head, files = head if isinstance(head, tuple) else (head, None)
             state[str(repo)] = {"sha": head, "at": now, **({"branch": target["name"]} if target else {}), **({"files": files} if files else {}),
-                                "ai": res["review"] != "disabled", "pending": res.get("left", []), "failed": res.get("failed", []),
+                                "ai": res["review"] != "disabled", "tooBig": res.get("tooBig", []),
+                                "stale": bool(target and target["sha"] == target["head"] and uncommitted(repo)), "pending": res.get("left", []), "failed": res.get("failed", []),
                                 "report": str(day_dir / names[repo] / "report.html"),
                                 "full_at": now if mode == "full" else prev.get("full_at", prev.get("at", now)),
                                 "full_sha": head if mode == "full" else prev.get("full_sha", prev.get("sha"))}
             STATE.write_text(json.dumps(state, indent=1))
             saved.append(repo.name)
+        elif res["status"] == "scanned" and str(repo) in state:
+            # a partial run also updates the findings history; if it saw other code, that history no longer
+            # matches the recorded commit
+            if not target or target["sha"] != state[str(repo)].get("sha") or uncommitted(repo):
+                state[str(repo)]["stale"] = True
+                STATE.write_text(json.dumps(state, indent=1))
         rows.append((repo.name, res["status"], res["mode"], res.get("risk", ""),
                      f"{res.get('counts', {})} review={res.get('review', '')}"))
     for repo, *_ in todo[cfg["max_repos_per_run"]:]:
@@ -1493,8 +1531,11 @@ def main():
 def verdict(level, blocking, manual, problems):
     """Print why a --fail-on run passes or fails, and give the exit code."""
     want = "Critical" if level == "critical" else "Critical or High"
-    for name, f in blocking[:20]:
-        say(f"fail-on: [{f['severity'].upper()}] {name} {f.get('did', '')} {f.get('file') or 'whole project'} - {f['title'][:100]}")
+    for name, f in blocking[:20]:  # no titles: they are AI or scanner text and could quote a secret into a CI log
+        where = f.get("file") or ", ".join(f.get("where", [])[:2]) or "whole project"
+        say(f"fail-on: [{f['severity'].upper()}] {name} {f.get('did', '')} {where}".replace("  ", " "))
+    if blocking:
+        say("fail-on: what each one is and how to fix it is in the report")
     for p in problems:
         say(f"fail-on: not fully checked: {p}")
     if manual:
@@ -1513,13 +1554,14 @@ def contextlib_quiet():
 
 def combine(repos, reports, state, day_dir, cfg):
     """(path of the combined page, checks between the repositories or None, why not)."""
-    rows, parts = [], []
+    rows, parts, secrets = [], [], set()
     for repo, name in report_names(repos).items():
         report = reports.get(repo)
         review = load_json(report.parent / "review.json", {}) if report else {}
         target = target_branch(repo, cfg["branch"]) if is_git(repo) else None
         stored = load_json(history_file(repo, target, state.get(str(repo), {})), {}).get("findings", {})
         shown = [f for f in stored.values() if f.get("status") not in ("fixed", "false-positive")]
+        secrets |= secure_review.secret_literals(repo, [{**f, "source": f.get("source") or "ai"} for f in stored.values()])
         _, gaps, assessed = report_html.compliance_status(review)
         counts_ = {s: sum(f.get("severity") == s for f in shown) for s in secure_review.SEVERITIES}
         rows.append({"name": name, "link": os.path.relpath(report, day_dir) if report else "",
@@ -1549,7 +1591,10 @@ def combine(repos, reports, state, day_dir, cfg):
         if cross is not None and len(parts) < len(repos):
             note += f" Only {len(parts)} of {len(repos)} repositories were included."
     path = day_dir / "combined.html"
-    page = combined.page(report_html.CSS, rows, secure_review.mask_all(cross), note, f"{datetime.now():%Y-%m-%d %H:%M}")
+    secrets = secure_review.not_in_names(secrets, [r.name for r in repos])
+    safe = secure_review.redact(secure_review.mask_all(cross), secrets)
+    page = combined.page(report_html.CSS, rows, safe, note, f"{datetime.now():%Y-%m-%d %H:%M}")
+    page = verify_report.scrub(page, secrets, secure_review.TOKEN_ONLY)[0]
     path.write_text(page, encoding="utf-8")
     return path, cross, note
 
@@ -1799,7 +1844,7 @@ def selftest():
                 got = ai_review(repo, repo / name, {**cfg, **extra}, ["a.js", "auth.js", "b.js"], (), repo / "c" / "x.json")
                 return got, sum(c.startswith("## Checklists") for c in calls), sum(c.startswith("# Compliance checks") for c in calls)
             stub_ok = lambda repo_, out, timeout, prompt: (calls.append(prompt), (1, 0, None, json.dumps(
-                {"checks": [{"id": "P1"}]} if prompt.startswith("# Compliance checks") else {"executive": "E"}
+                {"checks": [{"id": "P1", "status": "pass"}]} if prompt.startswith("# Compliance checks") else {"executive": "E"}
                 if prompt.startswith("Read ") else {"product": {"value": "Shop"}} if prompt.startswith("Describe the business")
                 else {"added": []})))[1]
             claude_pass = stub_ok
@@ -1869,6 +1914,21 @@ def selftest():
         assert not ok and "rc=1" in why, why
     finally:
         claude_pass, shutil.which = real, real_which
+    was = {"sha": "s", "branch": "main", "failed": [], "dirty": False}
+    on = lambda name: {"name": name}
+    assert usable_state(None, was, on("origin/main"), True) == was and usable_state(None, was, on("feature"), False) == {}
+    for gating in (True, False):
+        assert usable_state(None, {**was, "stale": True}, on("main"), gating) == {}
+        assert usable_state(None, {**was, "failed": ["semgrep"]}, on("main"), gating) == {}
+    assert usable_state(None, {"sha": "s"}, None, True) == {} and usable_state(None, {"sha": "s"}, None, False) == {"sha": "s"}
+    merged = {"added": [{"id": "A1", "status": "Confirmed", "severity": "Critical", "title": "t"}], "verdicts": {}}
+    with tempfile.TemporaryDirectory() as t:
+        assert [r["severity"] for r in serious_findings(Path(t), merged)] == ["critical"]
+    import contextlib, io
+    log = io.StringIO()
+    with contextlib.redirect_stderr(log):
+        verdict("high", [("p", {"severity": "high", "title": "password is hunter2-xyz", "file": "a.js"})], 0, [])
+    assert "hunter2-xyz" not in log.getvalue() and "a.js" in log.getvalue(), log.getvalue()
     assert parse_paths(["p", "--types", "sast", "--no-ai", "--fail-on", "high", "q"]) == ["p", "q"]
     for bad in (["--failon", "high"], ["--fail-on=high"]):
         try:

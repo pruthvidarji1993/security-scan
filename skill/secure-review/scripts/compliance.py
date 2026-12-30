@@ -80,18 +80,25 @@ PACKS = {
                           ("A11Y3", "Structure and contrast", "headings, page language, readable colour contrast")),
 }
 
-_EU = ("eu europe eea austria belgium bulgaria croatia cyprus czechia czech-republic denmark estonia finland france "
-       "germany greece hungary ireland italy latvia lithuania luxembourg malta netherlands poland portugal romania "
-       "slovakia slovenia spain sweden iceland liechtenstein norway uk united-kingdom great-britain england scotland "
-       "wales european-union").split()
-REGIONS = {**{n: "gdpr" for n in _EU}, "india": "india", "jordan": "jordan", "uae": "uae", "united-arab-emirates": "uae",
-           "saudi": "saudi", "saudi-arabia": "saudi", "ksa": "saudi", "usa": "usa", "us": "usa", "united-states": "usa",
-           "united-states-of-america": "usa", "california": "california"}
+_EU = ("eu eea europe european-union european-economic-area austria belgium bulgaria croatia cyprus czechia czech-republic denmark estonia "
+       "finland france germany greece hungary ireland italy latvia lithuania luxembourg malta netherlands holland poland "
+       "portugal romania slovakia slovenia spain sweden iceland liechtenstein norway").split()
+_UK = "uk united-kingdom great-britain britain england scotland wales northern-ireland".split()
+REGIONS = {**{n: "eu" for n in _EU}, **{n: "uk" for n in _UK}, "india": "india", "jordan": "jordan",
+           "uae": "uae", "united-arab-emirates": "uae", "emirates": "uae", "dubai": "uae", "abu-dhabi": "uae",
+           "saudi": "saudi", "saudi-arabia": "saudi", "kingdom-of-saudi-arabia": "saudi", "ksa": "saudi", "usa": "usa",
+           "us": "usa", "america": "usa", "united-states": "usa", "united-states-of-america": "usa", "california": "california"}
 
 
 def region(name):
-    n = re.sub(r"\(.*?\)", "", name.lower()).replace(".", "").strip()
-    return REGIONS.get("-".join(n.split()))
+    n = "-".join(re.sub(r"\(.*?\)", "", name.lower()).replace(".", "").split())
+    return REGIONS.get(n.removeprefix("the-").removeprefix("republic-of-"))
+
+
+def split_names(name):
+    """"EU/EEA" or "Germany and France" as separate countries; a name such as "Trinidad and Tobago" stays whole."""
+    parts = [p.strip() for p in re.split(r"/|&|\band\b", name) if p.strip()]
+    return parts if any(region(p) for p in parts) else [name]
 
 
 def select(profile):
@@ -99,7 +106,7 @@ def select(profile):
     countries, signals = (profile or {}).get("countries", []), (profile or {}).get("signals", {})
     found = {}  # region -> (known?, country names)
     others = []
-    for c in countries:
+    for c in [{**c, "name": n.strip()} for c in countries for n in split_names(c["name"])]:
         r = region(c["name"])
         if not r:
             others.append(c)
@@ -117,6 +124,9 @@ def select(profile):
             known, names = found[r]
             add(pid, "Applies" if known else "Likely", f"Users in {', '.join(names)} ({'stated' if known else 'assumed from the code'})")
 
+    europe = [found[r] for r in ("eu", "uk") if r in found]
+    if europe:  # GDPR and UK GDPR are one rule set here; the EU-only rules below look at "eu" alone
+        found["gdpr"] = (any(k for k, _ in europe), [n for _, names in europe for n in names])
     for pid, r in (("gdpr", "gdpr"), ("dpdp", "india"), ("cert-in", "india"), ("jordan", "jordan"), ("uae", "uae"),
                    ("saudi", "saudi"), ("ccpa", "california")):
         by_region(pid, r)
@@ -138,18 +148,20 @@ def select(profile):
         elif value is None and extra:
             add(pid, "Please confirm", f"Not known whether the product {what}")
         else:
-            skipped.append(f"{PACKS[pid]['name']}: " + (f"nothing shows that the product {what}" if not value
-                                                        else "no users seen in the country it covers"))
+            why = ([] if extra else ["no users seen in the country it covers"]) + (
+                [f"nothing shows that the product {what}"] if value is False else
+                [f"not known whether the product {what}"] if value is None else [])
+            skipped.append(f"{PACKS[pid]['name']}: " + ", and ".join(why))
 
     by_signal("pci", "payments", "takes payments")
     by_signal("hipaa", "health", "handles health data", "usa" in found)
     if signal("health")[0] and "usa" not in found:
         add("health", "Please confirm", "The product handles health data")
     by_signal("coppa", "children", "can be used by children", "usa" in found)
-    by_signal("eu-ai", "ai", "has AI features", "gdpr" in found)
+    by_signal("eu-ai", "ai", "has AI features", "eu" in found)
     value, status, evidence = signal("public_web")
     if value:
-        add("accessibility", "Likely" if "gdpr" in found else "Please confirm", f"The product has a public website. {evidence}".strip())
+        add("accessibility", "Likely" if "eu" in found else "Please confirm", f"The product has a public website. {evidence}".strip())
     else:
         skipped.append(f"{PACKS['accessibility']['name']}: no public website seen")
     return rules, skipped
@@ -161,16 +173,39 @@ def check_list(rules):
     return out + [c for r in rules for c in PACKS[r["id"]]["checks"]]
 
 
-def results(profile, data):
-    """Every selected check with the AI's answer. One it did not answer is "not-verified", never left out."""
+STATUS_WORDS = {"pass": "pass", "passed": "pass", "fail": "fail", "failed": "fail", "gap": "fail",
+                "not-verified": "not-verified", "not-applicable": "not-applicable", "n/a": "not-applicable",
+                "missing": "fail", "partial": "not-verified", "unknown": "not-verified", "cannot-tell": "not-verified"}
+
+
+def answers(data):
+    """{check id: row} for the checks answered with a status that is understood; {} for an unusable answer."""
     rows = data.get("checks") if isinstance(data, dict) else None
-    got = {str(c.get("id")): c for c in rows if isinstance(c, dict)} if isinstance(rows, list) else {}
+    if isinstance(rows, dict):
+        rows = [{**(v if isinstance(v, dict) else {"status": v}), "id": k} for k, v in rows.items()]
+    out = {}
+    for c in rows if isinstance(rows, list) else []:
+        if not isinstance(c, dict):
+            continue
+        word = re.sub(r"[\s_]+", "-", str(c.get("status") or "").strip().lower())
+        if word in STATUS_WORDS:
+            out[str(c.get("id") or "").strip().upper()] = {**c, "status": STATUS_WORDS[word]}
+    return out
+
+
+def results(profile, data):
+    """Every selected check with the AI's answer. One it did not answer is "not-verified", never left out.
+    [] when it answered none of them: that is no assessment, not a clean one."""
+    got = answers(data)
+    checks = check_list(select(profile)[0])
+    if not any(cid in got for cid, _, _ in checks):
+        return []
     out = []
-    for cid, title, _ in check_list(select(profile)[0]):
+    for cid, title, _ in checks:
         c = got.get(cid, {})
-        status = c.get("status") if c.get("status") in ("pass", "fail", "not-verified", "not-applicable") else "not-verified"
         ids = c.get("findings") if isinstance(c.get("findings"), list) else []
-        out.append({"id": cid, "title": title, "status": status, "evidence": str(c.get("evidence") or ("" if c else "The review did not answer this check.")),
+        out.append({"id": cid, "title": title, "status": c.get("status", "not-verified"),
+                    "evidence": str(c.get("evidence") or ("" if c else "The review did not answer this check.")),
                     "fix": str(c.get("fix") or ""), "findings": [str(i) for i in ids[:10]]})
     return out
 
@@ -186,5 +221,15 @@ def prompt(profile, instructions):
 if __name__ == "__main__":  # for the /secure-review skill: compliance.py <review.json> prints the checks to answer
     from pathlib import Path
     import business
-    review = json.loads(Path(sys.argv[1]).read_text())
-    print(prompt(business.build(review.get("profile")), ""))
+    path = Path(sys.argv[1])
+    review = json.loads(path.read_text())
+    # the project file counts here as it does for scan.py; the merged profile is kept for the report
+    given, scanned = {}, path.parent / "scan.json"
+    if scanned.is_file():
+        try:
+            given = json.loads((Path(json.loads(scanned.read_text())["meta"]["root"]) / business.PROJECT_FILE).read_text())
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    review["profile"] = business.build(review.get("profile"), [(business.PROJECT_FILE, given)])
+    path.write_text(json.dumps(review, indent=1))
+    print(prompt(review["profile"], ""))

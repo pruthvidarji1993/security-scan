@@ -575,8 +575,9 @@ def scan_wsv(root, proj, stacks, mode, tools, raw):
     if not (pdir / "node_modules").is_dir():
         # Installing would run the project's postinstall scripts - the reviewer decides, not this script.
         tools.append(tool("web-secure-verification", proj, "skipped",
-                          "node_modules missing - JS code checks skipped (dependency CVEs come from the "
-                          "lockfile via osv-scanner); install dependencies and re-run for full coverage"))
+                          "node_modules missing - JS code checks skipped; install dependencies and re-run for full coverage. "
+                          + ("Dependency CVEs are read from the lockfile by osv-scanner." if node_lockfile(root, proj)
+                             else "There is no lockfile, so dependency CVEs are NOT checked.")))
         return []
     skip = {"hydration", "bundle", "rsc-boundary"}  # React quality checks, not security - 75% of results on a big app
     if "next" not in stacks:
@@ -1120,6 +1121,11 @@ def cmd_scan(a):
                         for lf in [node_lockfile(root, p["path"])] if lf})
     if (stacks & OSV_STACKS or npm_locks) and "sca" in want:
         found += guarded("osv-scanner", ".", tools, scan_osv, root, tools, bool(stacks & OSV_STACKS), npm_locks)
+    if "sca" in want:
+        for p in projects:
+            if "node" in p["stacks"] and not (root / p["path"] / "node_modules").is_dir() and not node_lockfile(root, p["path"]):
+                tools.append(tool("osv-scanner", p["path"], "skipped",
+                                  "no lockfile and no node_modules - known CVEs in JS dependencies were NOT checked"))
     if mode != "deps":
         if "sast" in want and py_ready():
             found += guarded("semgrep", ".", tools, scan_semgrep, root, stacks, changed, tools)
@@ -1193,20 +1199,97 @@ REVIEW_FIELDS = ("title", "fix", "trace", "exploit", "who", "effort", "confidenc
                  "before", "after", "others", "topic", "owasp2025", "api", "llm")
 
 
+STATUSES = ("confirmed", "suspicion", "false-positive", "unverified")
+# Fields that must be one plain value; a model may answer with a list or a number
+_SCALARS = ("rule", "title", "file", "detail", "fix", "owasp", "owasp2025", "api", "llm", "mobile", "cwe", "effort",
+            "topic", "who", "category", "note", "trace", "exploit")
+
+
+def status_word(value):
+    """One of STATUSES. A word this tool does not know is "unverified", which --fail-on still counts."""
+    word = re.sub(r"[\s_]+", "-", str(value or "").strip().lower())
+    word = {"true-positive": "confirmed", "confirm": "confirmed", "false": "false-positive", "fp": "false-positive",
+            "suspected": "suspicion", "suspicious": "suspicion"}.get(word, word)
+    return word if word in STATUSES else "unverified"
+
+
+_SEVERITY_IN_TEXT = (("critical", r"critical|severe|blocker"), ("high", r"high"), ("medium", r"medium|moderate"),
+                     ("low", r"\blow\b"), ("info", r"\binfo"))  # worst first: "critical/high" is critical
+
+
+def known_severity(value):
+    """The severity named anywhere in a model's words, or None."""
+    text = str(value or "").lower()
+    return next((word for word, rx in _SEVERITY_IN_TEXT if re.search(rx, text)), None)
+
+
+def severity_word(value, default="medium", unknown="high"):
+    """`default` when nothing was said; `unknown` for a word this tool does not know, so it is never played down."""
+    return known_severity(value) or (unknown if value else default)
+
+
+_TEXT_FIELDS = ("title", "detail", "fix", "note")
+
+
+def plain(value):
+    """The record with every _SCALARS field as text or None."""
+    out = dict(value)
+    for k in _SCALARS:
+        if k in out and out[k] is not None:
+            v = out[k][0] if isinstance(out[k], list) and out[k] else out[k]
+            out[k] = v if isinstance(v, str) else str(v) if isinstance(v, (int, float)) else None
+        if k in _TEXT_FIELDS and k in out and out[k] is None:
+            out[k] = ""
+    return out
+
+
+def tidy(review):
+    """A model's review with every part in the shape the rest of the tool expects. Unknown keys are kept."""
+    if not isinstance(review, dict):
+        return {}
+    out = dict(review)
+    items = lambda k: out[k] if isinstance(out.get(k), list) else []
+    if "added" in out:
+        out["added"] = [plain(x) for x in items("added") if isinstance(x, dict)]
+        for a in out["added"]:
+            if "id" in a:
+                a["id"] = str(a["id"][0] if isinstance(a["id"], list) and a["id"] else a["id"])
+    for k in ("verdicts", "rules"):
+        if k in out:
+            got = out[k] if isinstance(out[k], dict) else {}
+            out[k] = {i: plain(v) for i, v in got.items() if isinstance(v, dict)}
+    if "routes" in out:
+        out["routes"] = [{k: v if isinstance(v, (str, int, type(None))) else str(v) for k, v in r.items()}
+                         for r in items("routes") if isinstance(r, dict)]
+    if "reviewed" in out:
+        out["reviewed"] = [f for f in items("reviewed") if isinstance(f, str)]
+    if "summary" in out and not isinstance(out["summary"], dict):
+        out["summary"] = {"executive": out["summary"]} if isinstance(out["summary"], str) else {}
+    for k in ("strengths", "context", "chains", "manual_checks", "roadmap", "top_risks", "legal"):
+        if k in out:
+            out[k] = items(k)
+    return out
+
+
 def merge(scan, review):
-    verdicts, rules = review.get("verdicts", {}), review.get("rules", {})
+    review = tidy(review)
+    obj = lambda v: v if isinstance(v, dict) else {}
+    verdicts, rules = obj(review.get("verdicts")), obj(review.get("rules"))
     findings = []
-    added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x}
-             for n, x in enumerate(review.get("added", []), 1)]
+    rows = review.get("added") if isinstance(review.get("added"), list) else []
+    added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x,
+              "severity": severity_word(x.get("severity"))} for n, x in enumerate(rows, 1)]
     for f in added:  # the model may write the line as "12" or "12-20"
         n = re.match(r"\s*(\d+)", str(f.get("line") or ""))
         f["line"] = int(n[1]) if n else None
     for f in scan["findings"] + added:
-        v = verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}") or {}
-        f = {**f, "status": v.get("status", f.get("status", "unverified")), "note": v.get("note", f.get("note", ""))}
-        if v.get("severity") in SEVERITIES:
-            f["severity"] = v["severity"]
-        f.update({k: v[k] for k in REVIEW_FIELDS if v.get(k)})  # readable wording for raw scanner output
+        v = plain(obj(verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}")))
+        f = {**f, "status": status_word(v.get("status") or f.get("status")), "note": v.get("note") or f.get("note") or ""}
+        now = severity_word(f.get("severity"))
+        f["severity"] = severity_word(v.get("severity"), now, now)  # "unchanged" and the like change nothing
+        f["title"] = f.get("title") or "Untitled finding"
+        f["category"], f["rule"] = f.get("category") or "security", f.get("rule") or ""
+        f.update(plain({k: v[k] for k in REVIEW_FIELDS if v.get(k)}))  # readable wording for raw scanner output
         findings.append(f)
     findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f.get("file") or "", f.get("line") or 0))
     return findings
@@ -1377,6 +1460,11 @@ GENERIC_WORDS = {"password", "passwd", "pass", "secret", "token", "key", "apikey
 SECRET_HINT = re.compile(r"secret|password|passwd|credential|api.?key|private.?key|hard.?code|B10[567]", re.I)
 
 
+def not_in_names(secrets, names):
+    """Drop values that are part of a project or branch name: it is printed anyway, and blanking it breaks links."""
+    return {s for s in secrets if not any(s.lower() in str(n).lower() for n in names if n)}
+
+
 def secret_literals(root, findings):
     """String literals on lines flagged as secrets, so no report text can repeat them."""
     values = set()
@@ -1423,6 +1511,8 @@ _TOKEN_FORMATS = re.compile(
     r"(?<=(?i:bearer) )(?=[\w.~+/|\-]{0,200}\d|[\w.~+/|\-]{0,200}[a-z][\w.~+/|\-]{0,200}[A-Z]|[\w.~+/|\-]{16})[\w.~+/|\-]{8,}={0,2}|"
     r"(?<=(?i:basic) )(?=[A-Za-z0-9+/]{0,200}[\d=]|[A-Za-z0-9+/]{0,200}[a-z][A-Za-z0-9+/]{0,200}[A-Z]|[A-Za-z0-9+/]{16})[A-Za-z0-9+/]{8,}={0,2}|"
     r"(?<=://)[^\s:/@\"']{0,100}:[^\s/@\"']{1,200}(?=@)|^[\s\"']*[A-Za-z0-9+/]{40,}={0,2}[\s\"',;+]*$", re.M)
+# The same without the last rule (a long line of base64), which in a finished page would also match long paths
+TOKEN_ONLY = re.compile(_TOKEN_FORMATS.pattern.rsplit("|^", 1)[0], re.M)
 # A reference to a secret, not a secret: ${DB_PASSWORD}, $TOKEN, {{ secret }}, <your-token>, true, 3600
 _REFERENCE = re.compile(r"""(?i)^(?:\$|\{\{|<|%|!|&|\*|\||>|process\.env|os\.environ|env\(|true\b|false\b|null\b|none\b|\d{1,6}$)""")
 
@@ -1621,15 +1711,17 @@ def source_line(root, file, line):
 def cmd_report(a):
     d = Path(a.dir).resolve()
     scan = json.loads((d / "scan.json").read_text())
-    review = json.loads((d / "review.json").read_text()) if (d / "review.json").exists() else {}
+    review = tidy(json.loads((d / "review.json").read_text())) if (d / "review.json").exists() else {}
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
+    # the project's own name and branch are on the cover: redacting them would blank ordinary text
+    secrets = not_in_names(secrets, [Path(scan["meta"]["root"]).name, scan["meta"].get("branch")])
     check_locations(scan["meta"]["root"], merged)
     add_anchors(scan["meta"]["root"], merged)
     review = redact(review, secrets)
     import report_html
     import history
-    fixed, scan_number = [], 1
+    fixed, scan_number, snapshot = [], 1, None
     scan["meta"]["created"] = scan["meta"]["date"]
     if a.history:
         hist = history.load(a.history)
@@ -1644,8 +1736,8 @@ def cmd_report(a):
         # histories written before dates were kept: the oldest finding says when the first scan was
         seen = [r["first_seen"] for r in hist.get("findings", {}).values() if r.get("first_seen")]
         scan["meta"]["created"] = hist.get("created") or min(seen, default=today)
-        history.save(a.history, {**history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today),
-                                 "created": scan["meta"]["created"]})
+        snapshot = {**history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today),
+                    "created": scan["meta"]["created"]}
     report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
     # scanners and the review quote code in any text field; history (saved above) keeps the original for matching
     findings = redact([mask_all({k: v for k, v in f.items() if k != "evidence"}) | {k: f[k] for k in ("evidence",) if k in f}
@@ -1654,18 +1746,20 @@ def cmd_report(a):
     review = mask_all(review)
     page = render(scan, review, findings, fixed, scan_number)
     import verify_report
-    leaked, problems = verify_report.check(page, findings, scan["meta"]["root"], secrets, _TOKEN_FORMATS, mask_secrets)
-    if leaked:  # never hand out a report that shows a secret, and do not leave an older one in its place
-        (d / "report.html").unlink(missing_ok=True)
-        sys.exit("report NOT saved: it still shows something that looks like a secret. Please report this as a bug.")
+    page, blanked = verify_report.scrub(page, secrets, TOKEN_ONLY)  # never hand out a report that shows a secret
+    problems = verify_report.check(page, findings, scan["meta"]["root"], mask_secrets)
+    if blanked:
+        problems.insert(0, f"{blanked} piece(s) of text that looked like a secret were blanked out; check that nothing else reads wrong")
     if problems:
         note = "<div class='warn'><strong>Draft: the automatic check failed.</strong> " + html.escape("; ".join(problems)) + ".</div>"
         page = page.replace('<main id="main">', '<main id="main">' + note, 1)
         for p in problems:
             print(f"WARNING: report check: {p}")
     (d / "report.html").write_text(page, encoding="utf-8")
-    shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
-             and f.get("category", "security") == "security"]
+    if snapshot:  # only now: a scan without a report must not count
+        history.save(a.history, snapshot)
+    shown = sorted((f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")),
+                   key=lambda f: f.get("category", "security") != "security")  # security first
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
     head, gaps, assessed = report_html.compliance_status(review)
     print(f"compliance: {compliance_rating(findings, gaps, assessed)}\ncompliance checks: {head}")
@@ -1674,7 +1768,9 @@ def cmd_report(a):
     for f in shown[:60]:
         loc = f"{f['file']}:{f['line']}" if f.get("file") and f.get("line") else (f.get("file") or "whole project (no single file)")
         tag = "" if f["status"] == "confirmed" else f" ({f['status']})"
-        print(f"[{f['severity'].upper()}]{tag} {loc} - {f['title']} - {f.get('fix') or ''}"[:300])
+        tag += "" if f.get("category", "security") == "security" else f" ({f['category']})"
+        line = f"[{f['severity'].upper()}]{tag} {loc} - {f['title']} - {f.get('fix') or ''}"
+        print(verify_report.blank(line, secrets, TOKEN_ONLY)[0][:300])
     if len(shown) > 60:
         print(f"... {len(shown) - 60} more in the report")
 
@@ -1974,7 +2070,7 @@ def cmd_selftest(_):
         rows, ended = health.support(d, [{"path": "."}], datetime.date(2026, 11, 1))
         got = {r["framework"]: r["status"] for r in rows}
         assert got == {"Next.js": "ended", "Vue": "unknown", "Angular": "ending", "Node.js": "unknown"}, got
-        assert {e["rule"] for e in ended} == {"nextjs-14-ended", "angular-20-ending"}, ended
+        assert {e["rule"] for e in ended} == {"nextjs-14", "angular-20"}, ended
         assert set(detect(d)[0]["stacks"]) >= {"next", "vue", "angular"}
         for i in range(20):
             (d / f"m{i}.js").write_text("x\n")
@@ -1994,12 +2090,62 @@ def cmd_selftest(_):
     good = "<a href='#f-SEC-01'>s</a><details id='f-SEC-01'></details>This report records <strong>1 findings"
     with tempfile.TemporaryDirectory() as t:
         Path(t, "a.js").write_text("x = 1\n")
-        run4 = lambda page, f=f4, secrets=(): verify_report.check(page, [f], t, secrets, _TOKEN_FORMATS, mask_secrets)
-        assert run4(good) == (False, [])
-        assert run4(good + "pa55-word-9", secrets=["pa55-word-9"])[0] and run4(good + " password ", secrets=["password"])[0] is False
-        assert "lead nowhere" in run4(good + "<a href='#gone'>g</a>")[1][0]
-        assert "counts" in run4(good.replace("1 findings", "2 findings"))[1][0]
-        assert "no longer match" in run4(good, {**f4, "evidence": [{"loc": "a.js:1", "code": "y = 2"}]})[1][0]
+        run4 = lambda page, f=f4: verify_report.check(page, [f], t, mask_secrets)
+        assert run4(good) == []
+        assert "lead nowhere" in run4(good + "<a href='#gone'>g</a>")[0]
+        assert "counts" in run4(good.replace("1 findings", "2 findings"))[0]
+        assert "no longer match" in run4(good, {**f4, "evidence": [{"loc": "a.js:1", "code": "y = 2"}]})[0]
+    scrub = lambda page, secrets=(): verify_report.scrub(page, secrets, TOKEN_ONLY)
+    assert scrub("<p>pa55-word-9</p><a title='pa55-word-9'>x</a>", ["pa55-word-9"]) == ("<p>[redacted]</p><a title='[redacted]'>x</a>", 2)
+    assert scrub("<p> password </p>", ["password"])[1] == 0
+    assert "ghp_" not in scrub(f"<td>ghp_{'a1' * 15}</td>")[0]
+    for harmless in ("<td>://localhost:3000&quot;&gt;@admin</td>", f"<td>{'src/components/' * 4}index</td>",
+                     "<style>.a{b:c}</style><img src='data:image/png;base64,AKIAABCDEFGHIJKLMNOP'>"):
+        assert scrub(harmless) == (harmless, 0), harmless
+    # status and severity words from a model never hide a finding from --fail-on
+    odd = merge({"findings": []}, {"added": ["junk", {"title": "t", "status": "True Positive", "severity": "Critical",
+                                                     "owasp": ["A01"], "effort": 2, "api": {"x": 1}},
+                                             {"title": "u", "status": "maybe", "severity": "moderate"}],
+                                   "verdicts": [], "rules": "x"})
+    assert [(f["status"], f["severity"]) for f in odd] == [("confirmed", "critical"), ("unverified", "medium")], odd
+    assert odd[0]["owasp"] == "A01" and odd[0]["effort"] == "2" and odd[0]["api"] is None
+    assert standards.web({"owasp2025": ["A01"]}) is None and standards.api({"api": ["API1"]}) is None
+    # compliance: any reasonable shape is read, and an unreadable one is "not assessed", never "no gaps"
+    assert compliance.answers({"checks": {"p1": "FAIL"}})["P1"]["status"] == "fail"
+    for bad in (None, {"checks": ["junk"]}, {"checks": [{"id": "P1"}]}, {"checks": "FAIL"}):
+        assert compliance.answers(bad) == {}, bad
+    assert compliance.results(business.build({}), {"checks": [{"id": "nope", "status": "pass"}]}) == []
+    rules = lambda *names, **sig: {r["id"] for r in compliance.select(business.build(
+        {"countries": [{"name": n, "status": "known"} for n in names], "signals": {k: {"value": v} for k, v in sig.items()}}))[0]}
+    assert "gdpr" in rules("UK", ai=True) and "eu-ai" not in rules("UK", ai=True)
+    assert {"gdpr", "eu-ai"} <= rules("The Netherlands", ai=True) and {"gdpr", "eu-ai"} <= rules("EU/EEA", ai=True)
+    assert "saudi" in rules("Kingdom of Saudi Arabia") and "uae" in rules("Dubai") and "gdpr" in rules("Northern Ireland")
+    for word, want in (("critical (CVSS 9.8)", "critical"), ("CRITICAL/HIGH", "critical"), ("Very High", "high"),
+                       (["critical"], "critical"), ("Blocker", "critical"), ("P0", "high"), ("", "medium")):
+        assert merge({"findings": []}, {"added": [{"title": "t", "severity": word}]})[0]["severity"] == want, word
+    scanned = {"findings": [{**finding("semgrep", "r", "critical", "t"), "id": "F001"}]}
+    assert merge(scanned, {"verdicts": {"F001": {"status": "confirmed", "severity": "unchanged"}}})[0]["severity"] == "critical"
+    messy = tidy({"added": ["junk", {"title": {"a": 1}, "detail": None, "file": ["a.js"], "id": ["A001"]}],
+                  "verdicts": [1], "reviewed": [{"x": 1}, "a.js"], "summary": "text", "routes": [{"path": ["/"]}], "keep": 1})
+    assert messy == {"added": [{"title": "", "detail": "", "file": "a.js", "id": "A001"}], "verdicts": {}, "reviewed": ["a.js"],
+                     "summary": {"executive": "text"}, "routes": [{"path": "['/']"}], "keep": 1}, messy
+    assert not_in_names({"acme-shop", "Zq81-word"}, ["acme-shop-api", None]) == {"Zq81-word"}
+    assert scrub("<p data-text='app_hunter22xy'>x</p>", ["Hunter22Xy"]) == ("<p data-text='app_[redacted]'>x</p>", 1)
+    assert compliance.answers({"checks": {"P1": "missing"}})["P1"]["status"] == "fail"
+    assert {"gdpr", "eu-ai"} <= rules("Germany and France", ai=True) and "gdpr" in rules("European Economic Area")
+    assert "gdpr" in rules("Republic of Ireland") and compliance.split_names("Trinidad and Tobago") == ["Trinidad and Tobago"]
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "package.json").write_text('{"dependencies": {"vue": "^2.6.14"}}')
+        Path(t, "composer.json").write_text('{"require": {"php": "^8.1"}}')
+        Path(t, "requirements.txt").write_text("Django~=3.2\n")
+        rows = {r["framework"]: r["status"] for r in health.support(Path(t), [{"path": "."}])[0]}
+        assert rows == {"Vue": "ended", "PHP": "unknown", "Django": "ended"}, rows
+    for framework, spec, line in (("PHP", "^8.1", None), ("PHP", "~8.1", None), ("Django", "~=5.0", None), ("Django", "~=4.2.1", "4.2"),
+                                  ("Vue", "^2.6.14", None), ("Vue", "~2.6.14", "2.6"), ("Django", "==4.2", "4.2"), ("Angular", "~20.0.0", "20")):
+        assert health.version_of(framework, spec) == line, (framework, spec)
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "package.json").write_text('{"engines": "node 18", "dependencies": ["x"]}')
+        assert health.declared(Path(t), ".") == []
     kept = render({**scan, "tools": [], "findings": []}, {"summary": {}}, [], None, 3)
     assert "<dt>Version</dt><dd>3</dd>" in kept and "<dt>Created</dt>" in kept and "Poppins" not in kept and "Risk context" not in kept
     assert _fmt_date("2026-12-30") == "30/12/2026" and _fmt_date("2026-12-30T13:05") == "30/12/2026 01:05 PM"

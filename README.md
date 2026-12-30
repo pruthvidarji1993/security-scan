@@ -202,6 +202,7 @@ Without `--fail-on` the step passes even when findings exist. To fail the build,
 
 - Open findings include ones carried from earlier scans, security and compliance, not code quality.
 - Scanner results that nobody checked (`--no-ai`) count. Findings marked "Needs manual test" are printed but do not fail the build.
+- A scan starts in full again after one where a scanner failed or uncommitted changes were read, and on another branch.
 - A pass covers only the scanners and AI areas you selected. A skipped scanner (for example no lockfile) does not
   fail the build; the report lists it.
 

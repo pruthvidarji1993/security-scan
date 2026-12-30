@@ -29,11 +29,24 @@ def version_of(framework, spec):
     """The release line a version spec pins: "14" for ^14.2.1, "4.2" for ==4.2.3. A range that allows other lines
     (>=18, ||) says nothing about what is installed."""
     m = re.fullmatch(r"\s*(?:\^|~=?|==|v)?\s*(\d+)(?:\.(\d+|x|\*))?(?:\.[\w*-]+)*\s*", str(spec))
+    text = str(spec).strip()
+    # where releases are per minor, ^8.1 (and composer ~8.1, pip ~=5.0) also allows later, supported ones
+    if m and framework in BY_MINOR and (text.startswith("^") or text.startswith("~") and len(re.findall(r"\.", text)) < 2):
+        return None
     if not m:
         return None
     if framework not in BY_MINOR:
         return m[1]
     return f"{m[1]}.{m[2]}" if m[2] and m[2].isdigit() else None
+
+
+def newest_allowed(framework, spec):
+    """For a range over minor releases (^8.1, ~=4.2): the line it allows that is supported longest."""
+    m = re.fullmatch(r"\s*(?:\^|~=?)\s*(\d+)\.(\d+)(?:\.[\w*-]+)*\s*", str(spec))
+    if not m or framework not in BY_MINOR:
+        return None
+    lines = [l for l in EOL[framework] if l.split(".")[0] == m[1] and int(l.split(".")[1]) >= int(m[2])]
+    return max(lines, key=EOL[framework].get) if lines else None
 
 
 def declared(root, project):
@@ -50,19 +63,20 @@ def declared(root, project):
         try:
             v = json.loads(read(name) or "{}")
             return v if isinstance(v, dict) else {}
-        except ValueError:
+        except (ValueError, RecursionError):
             return {}
 
     rel = lambda name: name if project == "." else f"{project}/{name}"
     pkg = parse("package.json")
-    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+    obj = lambda v: v if isinstance(v, dict) else {}
+    deps = {**obj(pkg.get("dependencies")), **obj(pkg.get("devDependencies"))}
     out += [(label, deps[k], rel("package.json")) for k, label in NPM.items() if k in deps]
     node = read(".nvmrc").strip()
     if node:
         out.append(("Node.js", node, rel(".nvmrc")))
-    elif (pkg.get("engines") or {}).get("node"):
+    elif obj(pkg.get("engines")).get("node"):
         out.append(("Node.js", pkg["engines"]["node"], rel("package.json")))
-    composer = parse("composer.json").get("require") or {}
+    composer = obj(parse("composer.json").get("require"))
     out += [(label, composer[k], rel("composer.json")) for k, label in (("laravel/framework", "Laravel"), ("php", "PHP")) if k in composer]
     for name in ("requirements.txt",):
         m = re.search(r"(?mi)^\s*django\s*(?:\[[^\]]*\])?\s*((?:==|~=)\s*[\w.*]+)", read(name))
@@ -78,12 +92,16 @@ def support(root, projects, today=None):
     for p in projects:
         for framework, spec, manifest in declared(root, p["path"]):
             line = version_of(framework, spec)
+            ranged = not line and bool(newest_allowed(framework, spec))
+            line = line or newest_allowed(framework, spec)
             date = EOL[framework].get(line) if line else None
             end = datetime.date.fromisoformat(date) if date else None
             status = "unknown" if not end else "ended" if end < today else "ending" if (end - today).days <= 90 else "supported"
+            if ranged and status != "ended":  # an older, ended release may be installed; the range does not say
+                status, date = "unknown", None
             rows.append({"framework": framework, "version": str(spec)[:30], "file": manifest, "status": status, "date": date or ""})
             if status in ("ended", "ending"):
-                found.append({"rule": f"{framework.lower().replace('.', '')}-{line}-{status}",
+                found.append({"rule": f"{framework.lower().replace('.', '')}-{line}",  # no status: ending -> ended is the same finding
                               "severity": "medium" if status == "ended" else "low",
                               "title": f"{framework} {line} {'is past' if status == 'ended' else 'is close to'} its end of support ({date})",
                               "file": manifest, "detail": f"{manifest} declares {framework} {spec}. After {date} it gets no security fixes "
@@ -111,7 +129,7 @@ def code_health(root, files):
     if large:
         large.sort(reverse=True)
         found.append({"rule": "very-large-files", "severity": "low", "title": f"{len(large)} source file(s) have more than 1,000 lines",
-                      "file": large[0][1], "detail": ", ".join(f"{f} ({n} lines)" for n, f in large[:10]),
+                      "file": None, "detail": ", ".join(f"{f} ({n} lines)" for n, f in large[:10]),
                       "fix": "Split them by job; large files are hard to review and test."})
     if len(code) >= 20 and not any(TEST_RX.search(f) for f in code):
         found.append({"rule": "no-tests", "severity": "medium", "title": "No test files were found", "file": None,

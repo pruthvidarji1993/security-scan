@@ -30,16 +30,16 @@ def _cwe(f):
 
 def web(f):
     """OWASP Top 10:2025 id of a finding, or None."""
-    if f.get("owasp2025") in WEB_2025:
+    if str(f.get("owasp2025")) in WEB_2025:
         return f["owasp2025"]
     if _cwe(f) in EXCEPTION_CWE:
         return "A10"
-    return FROM_2021.get(f.get("owasp"))
+    return FROM_2021.get(str(f.get("owasp")))
 
 
 def api(f):
-    return f["api"] if f.get("api") in API_2023 else API_CWE.get(_cwe(f))
+    return f["api"] if str(f.get("api")) in API_2023 else API_CWE.get(_cwe(f))
 
 
 def llm(f):
-    return f["llm"] if f.get("llm") in LLM_2026 else None
+    return f["llm"] if str(f.get("llm")) in LLM_2026 else None

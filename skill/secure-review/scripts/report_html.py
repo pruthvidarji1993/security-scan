@@ -231,7 +231,7 @@ def profile_of(review):
 def compliance_rows(review):
     """Every selected check with its answer; [] when the compliance review did not run."""
     data, profile = review.get("compliance"), profile_of(review)
-    if not (isinstance(data, dict) and data.get("checks") and profile):
+    if not (compliance.answers(data) and profile):
         return []
     return compliance.results(profile, data)
 
@@ -243,10 +243,11 @@ def compliance_status(review):
         return "Not assessed (the compliance review did not run in this scan)", 0, False
     gaps = sum(c["status"] == "fail" for c in rows)
     unknown = sum(c["status"] == "not-verified" for c in rows)
-    head = f"{gaps} gap(s) found" if gaps else "no gaps visible in the code"
+    assessed = any(c["status"] != "not-verified" for c in rows)
+    head = f"{gaps} gap(s) found" if gaps else "no gaps visible in the code" if assessed else "nothing could be judged from the code"
     if unknown:
         head += f", {unknown} check(s) cannot be judged from code"
-    return head, gaps, True
+    return head, gaps, assessed
 
 
 def business_rows(profile, e):
@@ -294,7 +295,7 @@ def compliance_section(review, did, e):
 
     assessed = (review.get("compliance") or {}).get("assessed")
     out = (f"<p><strong>Result: {e(head)}.</strong>{e(f' Assessed on {str(assessed)[:10]}.') if assessed else ''}</p>"
-           "<p>The rules below were chosen from what the project shows and what you told us. "
+           "<p>The rules below were chosen from what the project shows, its project file and your answers. "
            "<strong>Applies</strong>: the fact behind it is stated. <strong>Likely</strong>: it is inferred from the code. "
            "<strong>Please confirm</strong>: not enough is known.</p>"
            "<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Rule</th><th scope='col'>Status</th>"
@@ -441,7 +442,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 {kpi(sum(quick(f) for f in shown), 'Quick Wins', 'Medium or higher, under 2 hours each')}</div>
 {f"<div class='callout'><h3>Do these first</h3><ol>{today}</ol></div>" if today else ''}
 {paras(summary.get('executive')) or "<p class='empty'>The executive summary was not written (the AI review did not run).</p>"}
-<p>This report records <strong>{len(shown)} findings: {sev_n(shown, 'critical')} Critical, {sev_n(shown, 'high')} High, {sev_n(shown, 'medium')} Medium, {sev_n(shown, 'low')} Low and {sev_n(shown, 'info')} Informational</strong>. {n_all} are about security and {len(quality)} are about compliance or code quality.</p>
+<p>This report records <strong>{len(shown)} findings: {sev_n(shown, 'critical')} Critical, {sev_n(shown, 'high')} High, {sev_n(shown, 'medium')} Medium, {sev_n(shown, 'low')} Low and {sev_n(shown, 'info')} Informational</strong>. {n_all} {'is' if n_all == 1 else 'are'} about security and {len(quality)} {'is' if len(quality) == 1 else 'are'} about compliance or code quality.</p>
 <p>The security score starts at 100 and loses points for each security finding (Critical 20, High 8, Medium 3, Low 1). The same problem found in more places adds a quarter for each, up to four. Unconfirmed results count half. Then a limit applies: with any confirmed Critical finding the score cannot be above 49, and with any confirmed High finding it cannot be above 74. Compliance and code quality findings do not change the score.{score_note} A low score does not mean the code has no value: most Critical and High fixes are small, and the score rises quickly once they are done.</p>
 {f"<h3>Top risks</h3><ol>{risks_html}</ol>" if risks_html else ''}"""))
 
@@ -571,7 +572,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         if f.get("before") or f.get("after"):
             fixbox = (f"<div class='ba'><div><p class='ba-l'>Before</p><pre><code>{e(f.get('before', ''))}</code></pre></div>"
                       f"<div><p class='ba-l'>After</p><pre><code>{e(f.get('after', ''))}</code></pre></div></div>")
-        others = f.get("others") or ""
+        others = e(f.get("others") or "")
         if many:
             others += ("" if not others else " ") + "Same issue also at: " + ", ".join(e(loc(x)) for x in g[1:9]) + (f" and {len(g) - 9} more" if len(g) > 9 else "")
         body = (f"<h4>What is wrong</h4>{paras(f.get('detail') or f['title_full'])}"
@@ -580,7 +581,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 + (f"<h4>Why it matters</h4>{paras(f.get('why') or f.get('note'))}" if f.get("why") or f.get("note") else "")
                 + (f"<h4>How to fix</h4>{('<p>' + e(f['fix']) + '</p>') if f.get('fix') else ''}{fixbox}" if f.get("fix") or fixbox else "")
                 + (f"<h4>How to check the fix</h4>{paras(f['verify'])}" if f.get("verify") else "")
-                + (f"<h4>Other places and notes</h4><p>{others if many else e(others)}</p>" if others else ""))
+                + (f"<h4>Other places and notes</h4><p>{others}</p>" if others else ""))
         hist_badge = {"new": " <span class='badge new'>NEW</span>", "reopened": " <span class='badge reopened'>REOPENED</span>"}.get(f.get("hist_status"), "") if tracked else ""
         return (f"<details class='finding' id='f-{e(f['did'])}' data-severity='{SEV_LABEL[f['severity']]}' data-category='{e(category_of(f))}' "
                 f"data-area='{AREA.get(f.get('category', 'security'), 'Security')}' data-source='{e('AI review' if f['source'] == 'ai' else f['source'])}' data-text='{e(text)}'>"
@@ -646,16 +647,20 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         return (f"<div class='phase-card'><h3>{title}</h3><p>{sub}</p><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>ID</th>"
                 f"<th scope='col'>Problem to fix</th><th scope='col'>Effort</th></tr></thead><tbody>{rows}</tbody></table></div></div>")
     low_all = [f for f in shown if f["severity"] in ("low", "info")]
-    plan = (phase("Phase 1: Hotfix", "Now, on every branch that is deployed. These are usually small changes.", [f for f in shown if f["severity"] == "critical"])
-            + phase("Phase 2: Protect people and money", "This sprint.", [f for f in shown if f["severity"] == "high"])
-            + phase("Phase 3: Close the gaps", "Next 1 to 2 sprints.", [f for f in shown if f["severity"] == "medium"])
-            + phase("Phase 4: Make it stay good", "Plan these with the normal work.", low_all))
+    stages = [(name, sub, items) for name, sub, items in (
+        ("Hotfix", "Now, on every branch that is deployed. These are usually small changes.", [f for f in shown if f["severity"] == "critical"]),
+        ("Protect people and money", "This sprint.", [f for f in shown if f["severity"] == "high"]),
+        ("Close the gaps", "Next 1 to 2 sprints.", [f for f in shown if f["severity"] == "medium"]),
+        ("Make it stay good", "Plan these with the normal work.", low_all)) if items]
+    plan = "".join(phase(f"Phase {n}: {name}", sub, items) for n, (name, sub, items) in enumerate(stages, 1))
+    count = {1: "one phase", 2: "two phases", 3: "three phases", 4: "four phases"}.get(len(stages))
+    intro = f"We suggest {count}. Each phase makes the product clearly safer." if count else ""
     manual = review.get("manual_checks") or [
         "Look for signs that a finding was already used: unknown admin accounts, odd orders or payments, unexpected data exports.",
         "Rotate any secret that appears in the code or in git history, even if the current file no longer has it.",
         "Check the cloud account: public storage, open database ports, who can read the repositories."]
     roadmap = review.get("roadmap") or []
-    sections.append(("conclusion", "Action plan and next steps", f"""<p>We suggest four phases. Each phase makes the product clearly safer.</p>{plan or "<p class='empty'>Nothing to fix.</p>"}
+    sections.append(("conclusion", "Action plan and next steps", f"""<p>{intro}</p>{plan or "<p class='empty'>Nothing to fix.</p>"}
 <h3>Checks that your team must do</h3><p>These cannot be seen from the code.</p><ul>{''.join(f'<li>{e(m)}</li>' for m in manual)}</ul>
 {('<h3>Later (roadmap)</h3><ol>' + ''.join(f'<li>{e(r)}</li>' for r in roadmap) + '</ol>') if roadmap else ''}
 <div class="signatures"><div><div class="signature-line">Reviewed by (Zignuts Technolab)</div></div><div><div class="signature-line">Accepted by (client)</div></div></div>"""))
@@ -670,6 +675,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
             st, note = "PARTIAL", f"{len(hit)} unconfirmed result(s): " + ", ".join(link(f) for f in hit[:6])
         else:
             st, note = sr.check_state(k, meta, scan["tools"], review)
+        if k == "A09" and st == "PASS" and any(c["id"] == "P12" and c["status"] == "fail" for c in compliance_rows(review)):
+            st, note = "PARTIAL", "The compliance checks found a gap in audit logging and alerting. See Compliance."
         owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.replace(' ', '-')}'><strong>{st}</strong></td><td>{note}</td></tr>"
     unmapped = sum(not standards.web(f) for f in security)
 

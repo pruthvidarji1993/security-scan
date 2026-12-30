@@ -1,7 +1,10 @@
 """A last look at the finished report, before anyone reads it: counts add up, links work, code samples match the
-files, and no secret is visible."""
+files. scrub() removes anything that still looks like a secret."""
+import html
 import re
 from pathlib import Path
+
+_KEEP = re.compile(r"(<(?:style|script)>.*?</(?:style|script)>|<[^>]*>)", re.S)
 
 
 def visible(page):
@@ -9,12 +12,40 @@ def visible(page):
     return re.sub(r"<(style|script)>.*?</\1>|data:image/[^\"']+", "", page, flags=re.S)
 
 
-def check(page, findings, root, secrets, token_formats, mask):
-    """(leaked, problems). `leaked` must stop the report; `problems` mark it as a draft."""
+def blank(text, secrets, token_formats):
+    """(text without what looks like a secret, how many were blanked)."""
+    count = 0
+    # only values that cannot be an ordinary word, so the report's own wording is never touched
+    for s in sorted((s for s in secrets if len(s) >= 8 and not s.isalpha()), key=len, reverse=True):
+        text, n = re.subn(re.escape(s), "[redacted]", text, flags=re.I)
+        count += n
+    text, n = token_formats.subn("[redacted]", text)
+    return text, count + n
+
+
+def scrub(page, secrets, token_formats):
+    """blank() over a finished page: its text and attribute values, not styles, scripts or embedded images."""
+    count = 0
+
+    def clean(escaped):
+        nonlocal count
+        text, n = blank(html.unescape(escaped), secrets, token_formats)
+        count += n
+        return html.escape(text) if n else escaped
+
+    attribute = lambda m: m[0] if m[2].startswith("data:image") else f"={m[1]}{clean(m[2])}{m[1]}"
+    parts = _KEEP.split(page)
+    for i, part in enumerate(parts):
+        if not i % 2:
+            parts[i] = clean(part)
+        elif not part.startswith(("<style", "<script")):
+            parts[i] = re.sub(r"""=(["'])(.*?)\1""", attribute, part, flags=re.S)
+    return "".join(parts), count
+
+
+def check(page, findings, root, mask):
+    """Problems that mark the report as a draft."""
     text = visible(page)
-    # only values that cannot be an ordinary word, so the report's own wording never trips this
-    strong = [s for s in secrets if len(s) >= 8 and not s.isalpha()]
-    leaked = any(s in text for s in strong) or bool(token_formats.search(text))
     problems = []
     targets = set(re.findall(r"\bid=['\"]([^'\"]+)", text))
     dead = sorted(set(re.findall(r"href=['\"]#([^'\"]+)", text)) - targets)
@@ -42,4 +73,4 @@ def check(page, findings, root, secrets, token_formats, mask):
                 stale.append(ev["loc"])
     if stale:
         problems.append(f"code sample(s) no longer match the file: {', '.join(stale[:5])}")
-    return leaked, problems
+    return problems

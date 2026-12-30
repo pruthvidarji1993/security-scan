@@ -81,7 +81,9 @@ def build(raw, sources=()):
                 continue
             seen = p["signals"][k]
             if not given[k] and seen["value"]:  # "no" never hides what the code shows
-                seen.update(status="assumed", evidence=f"{seen['evidence']} ({label} says no: please confirm)".strip())
+                note = f"({label} says no: please confirm)"
+                seen.update(status="assumed", evidence=seen["evidence"] if note in seen["evidence"]
+                            else f"{seen['evidence']} {note}".strip())
             else:
                 p["signals"][k] = {"value": given[k], "status": "known", "evidence": label}
     return p
