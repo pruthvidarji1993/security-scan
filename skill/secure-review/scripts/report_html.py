@@ -8,6 +8,9 @@ import html
 import re
 from pathlib import Path
 
+import business
+import compliance
+
 SEV_LABEL = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low", "info": "Informational"}
 SEV_CLASS = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "info": "informational"}
 SEV_WEIGHT = {"critical": 20, "high": 8, "medium": 3, "low": 1, "info": 0}
@@ -215,56 +218,98 @@ def score_verdict(score, crit, high):
     return "Fair. Plan the remaining fixes."
 
 
-GDPR_STATUS = {"pass": ("PASS", "Seen in code"), "fail": ("FAIL", "Gap"), "not-verified": ("PARTIAL", "Cannot tell from code"),
-               "not-applicable": ("", "Not applicable")}
+CHECK_STATUS = {"pass": ("PASS", "Seen in code"), "fail": ("FAIL", "Gap"), "not-verified": ("PARTIAL", "Cannot tell from code"),
+                "not-applicable": ("", "Not applicable")}
 
 
-def gdpr_checks(gdpr):
-    """The AI's answer is untrusted in shape: keep only check rows that are objects."""
-    rows = gdpr.get("checks") if isinstance(gdpr, dict) else None
-    return [c for c in rows if isinstance(c, dict)] if isinstance(rows, list) else []
+def profile_of(review):
+    """The business profile in a safe shape; None when there is none."""
+    return business.build(review["profile"]) if isinstance(review.get("profile"), dict) else None
 
 
-def gdpr_status(gdpr):
-    """(headline, gaps). Never "compliant": reading code cannot establish that."""
-    checks = gdpr_checks(gdpr)
-    if not checks:
-        return "Not assessed (the GDPR review did not run in this scan)", 0
-    gaps = sum(c.get("status") == "fail" for c in checks)
-    unknown = sum(c.get("status") == "not-verified" for c in checks)
+def compliance_rows(review):
+    """Every selected check with its answer; [] when the compliance review did not run."""
+    data, profile = review.get("compliance"), profile_of(review)
+    if not (isinstance(data, dict) and data.get("checks") and profile):
+        return []
+    return compliance.results(profile, data)
+
+
+def compliance_status(review):
+    """(headline, gaps, assessed). Never "compliant": reading code cannot establish that."""
+    rows = compliance_rows(review)
+    if not rows:
+        return "Not assessed (the compliance review did not run in this scan)", 0, False
+    gaps = sum(c["status"] == "fail" for c in rows)
+    unknown = sum(c["status"] == "not-verified" for c in rows)
     head = f"{gaps} gap(s) found" if gaps else "no gaps visible in the code"
     if unknown:
         head += f", {unknown} check(s) cannot be judged from code"
-    return head, gaps
+    return head, gaps, True
 
 
-def gdpr_section(gdpr, e):
-    head, _ = gdpr_status(gdpr)
-    if not gdpr_checks(gdpr):
+def business_rows(profile, e):
+    """What the product is, each fact marked as stated or inferred."""
+    if not profile:
+        return ""
+    mark = lambda f: f" <span class='kpi-note'>({'Known' if f['status'] == 'known' else 'Assumed'}{': ' + e(f['evidence']) if f.get('evidence') else ''})</span>"
+    rows = [(label, e(profile[k]["value"]) + mark(profile[k]))
+            for k, label in (("product", "What it does"), ("industry", "Industry"), ("users", "Who uses it")) if profile[k]["value"]]
+    if profile["countries"]:
+        rows.append(("Countries", "<br>".join(e(c["name"]) + mark(c) for c in profile["countries"])))
+    rows += [(label, e(", ".join(profile[k])) + " <span class='kpi-note'>(Assumed)</span>")
+             for k, label in (("roles", "User roles"), ("flows", "Main flows"), ("data", "Sensitive data")) if profile[k]]
+    features = [f"{business.SIGNALS[k]}: {'yes' if s['value'] else 'no'} <span class='kpi-note'>({'Known' if s['status'] == 'known' else 'Assumed'})</span>"
+                for k, s in profile["signals"].items() if s["value"] is not None]
+    if features:
+        rows.append(("Features", "<br>".join(features)))
+    unknown = [business.SIGNALS[k] for k, s in profile["signals"].items() if s["value"] is None]
+    if unknown:
+        rows.append(("Not known", "Whether it: " + "; ".join(unknown)))
+    return "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
+
+
+def compliance_section(review, did, e):
+    head = compliance_status(review)[0]
+    profile = profile_of(review)
+    if not profile:
         return f"<p class='empty'>{e(head)}.</p>"
-    lst = lambda v: [x for x in v if x] if isinstance(v, list) else []
-    regions = "; ".join(f"{r.get('name')} ({r.get('evidence', '')})" if isinstance(r, dict) else str(r)
-                        for r in lst(gdpr.get("regions")))
-    applies = {"yes": "Yes", "likely": "Likely", "no": "No sign that it applies"}.get(gdpr.get("applies"), "Unknown from the code")
-    other = ", ".join(str(x) for x in lst(gdpr.get("other_laws")))
-    facts = [("Business", gdpr.get("business") or "Not identified"), ("Regions served", regions or "Not identified"),
-             ("Does GDPR apply?", f"{applies}. {gdpr.get('why', '')}".strip()),
-             ("Personal data handled", ", ".join(str(x) for x in lst(gdpr.get("personal_data"))) or "None found")]
-    if other:
-        facts.append(("Other privacy laws that may apply", other))
-    rows = ""
-    for c in gdpr_checks(gdpr):
-        cls, label = GDPR_STATUS.get(c.get("status"), ("PARTIAL", "Cannot tell from code"))
-        rows += (f"<tr><td>{e(c.get('id'))}</td><td>{e(c.get('title'))}<br><small class='kpi-note'>{e(c.get('article'))}</small></td>"
-                 f"<td class='st-{cls}'><strong>{label}</strong></td><td>{e(c.get('evidence'))}</td><td>{e(c.get('fix'))}</td></tr>")
-    when = f" Assessed on {str(gdpr['assessed'])[:10]}." if gdpr.get("assessed") else ""
-    return (f"<p><strong>Result: {e(head)}.</strong>{e(when)}</p>"
-            "<div class='table-wrap'><table class='data-table'><tbody>"
-            + "".join(f"<tr><th scope='row'>{a}</th><td>{e(b)}</td></tr>" for a, b in facts) + "</tbody></table></div>"
-            "<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>ID</th><th scope='col'>Requirement</th>"
-            f"<th scope='col'>Result</th><th scope='col'>Evidence</th><th scope='col'>What to do</th></tr></thead><tbody>{rows}</tbody></table></div>"
-            "<p class='kpi-note'>Based on reading the code only. This is not legal advice and not a certification of compliance: "
-            "contracts, processes and policies outside the repository were not seen.</p>")
+    rules, skipped = compliance.select(profile)
+    rows = {c["id"]: c for c in compliance_rows(review)}
+
+    def table(checks):
+        body = ""
+        for cid, title, _ in checks:
+            c = rows.get(cid)
+            if not c:
+                continue
+            cls, label = CHECK_STATUS[c["status"]]
+            linked = ", ".join(link_by(c["findings"], did, e))
+            body += (f"<tr><td>{e(title)}</td><td class='st-{cls}'><strong>{label}</strong></td><td>{e(c['evidence'])}</td>"
+                     f"<td>{e(c['fix'])}</td><td>{linked}</td></tr>")
+        return ("<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Requirement</th><th scope='col'>Result</th>"
+                "<th scope='col'>What we saw in the code</th><th scope='col'>What to do</th><th scope='col'>Findings</th></tr></thead>"
+                f"<tbody>{body}</tbody></table></div>") if body else ""
+
+    assessed = (review.get("compliance") or {}).get("assessed")
+    out = (f"<p><strong>Result: {e(head)}.</strong>{e(f' Assessed on {str(assessed)[:10]}.') if assessed else ''}</p>"
+           "<p>The rules below were chosen from what the project shows and what you told us. "
+           "<strong>Applies</strong>: the fact behind it is stated. <strong>Likely</strong>: it is inferred from the code. "
+           "<strong>Please confirm</strong>: not enough is known.</p>"
+           "<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Rule</th><th scope='col'>Status</th>"
+           f"<th scope='col'>Why</th><th scope='col'>What our facts rest on (checked {compliance.CHECKED_ON})</th></tr></thead><tbody>"
+           + "".join(f"<tr><td>{e(r['name'])}</td><td><strong>{e(r['state'])}</strong></td><td>{e(r['reason'])}</td><td>{e(r['basis'])}</td></tr>"
+                     for r in rules) + "</tbody></table></div>")
+    if any(compliance.PACKS[r["id"]]["privacy"] for r in rules) and rows:
+        out += "<h3>Privacy controls (used by every privacy law above)</h3>" + table(compliance.COMMON)
+    for r in rules:
+        t = table(compliance.PACKS[r["id"]]["checks"])
+        if t:
+            out += f"<h3>{e(r['name'])}</h3>{t}"
+    if skipped:
+        out += "<h3>Not selected</h3><ul>" + "".join(f"<li>{e(x)}</li>" for x in skipped) + "</ul>"
+    return out + ("<p class='kpi-note'>Based on reading the code only. This is not legal advice and not a certification of compliance: "
+                  "contracts, processes and policies outside the repository were not seen.</p>")
 
 
 def render(sr, scan, review, findings, fixed=None, scan_number=1):
@@ -301,8 +346,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     points, score = score_parts(findings)
     score_note = (f" Here the points alone give {points}, and the limit for a confirmed "
                   f"{'Critical' if score == 49 else 'High'} finding brings it down to {score}.") if points != score else ""
-    gdpr_head, gdpr_gaps = gdpr_status(review.get("gdpr"))
-    comp = sr.compliance_rating(shown, gdpr_gaps, bool(gdpr_checks(review.get("gdpr"))))
+    _, gaps_n, assessed = compliance_status(review)
+    comp = sr.compliance_rating(shown, gaps_n, assessed)
     comp_serious = [f for f in shown if f.get("category") == "compliance" and f["severity"] in ("critical", "high")]
     effort_of = lambda f: (f.get("effort") or DEFAULT_EFFORT.get(f["source"], "")).upper()[:1]
     quick = lambda f: effort_of(f) == "S" and f["severity"] in ("critical", "high", "medium")
@@ -366,7 +411,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         "Automated checks only. The AI review did not run, so access-control flaws are not counted and this score is an upper bound.")
     if sr.limited_review(meta, review):
         caption += " This was a limited review, so the real score can be lower. See Scope and method."
-    if comp_serious or gdpr_gaps:
+    if comp_serious or gaps_n:
         caption += " The score covers security only. Compliance has open problems that it does not count."
     kpi = lambda v, l, n="": f"<div class='kpi'><div class='kpi-value'>{v}</div><div class='kpi-label'>{l}</div><div class='kpi-note'>{n}</div></div>"
     top_risks = review.get("top_risks") or [
@@ -406,14 +451,12 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                     f"<tr><td>{e(r.get('name'))}</td><td>{e(r.get('why'))}</td><td>{', '.join(link_by(r.get('ids') or [], did, e))}</td></tr>"
                     for r in ctx_rows) + "</tbody></table></div>") if ctx_rows else \
         "<p class='empty'>The review did not describe which data this project handles. Add it by hand if the client needs it.</p>"
-    rules = review.get("legal") or []
-    rules_html = "".join(f"<li><strong>{e(r.get('name'))}:</strong> {e(r.get('text'))}</li>" for r in rules) or \
-        ("<li><strong>Personal data laws</strong> (GDPR, CCPA, state breach laws): apply when the product stores data about people in those regions.</li>"
-         "<li><strong>PCI DSS</strong>: applies if the product takes card payments. Sending cards straight to the payment provider keeps the scope small.</li>")
-    sections.append(("context", "Risk and legal context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
-{ctx_html}<h3>Rules that may apply</h3><p>This is not legal advice. Please check these points with a lawyer.</p><ul>{rules_html}</ul>"""))
+    extra = "".join(f"<li><strong>{e(r.get('name'))}:</strong> {e(r.get('text'))}</li>" for r in review.get("legal") or []
+                    if isinstance(r, dict))
+    sections.append(("context", "Risk context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
+{ctx_html}{f'<h3>Legal points to check</h3><p>This is not legal advice.</p><ul>{extra}</ul>' if extra else ''}"""))
 
-    sections.append(("gdpr", "GDPR compliance", gdpr_section(review.get("gdpr"), e)))
+    sections.append(("compliance", "Compliance", compliance_section(review, did, e)))
 
     # Scope and method
     tool_rows = "".join(
@@ -479,7 +522,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                        f"<div class='table-wrap'><table class='data-table'><thead><tr><th>ID</th><th>Category</th><th>Findings</th></tr></thead><tbody>{mrows}</tbody></table></div>"
                        f"<p class='kpi-note'>{sum(sr.mobile_category(f) is None for f in msec)} mobile finding(s) not mapped to a category. A row with - was checked and nothing was found; it is not proof the area is secure.</p>")
     sections.append(("inventory", "Project snapshot", f"""<div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Part</th><th scope="col">Detail</th></tr></thead><tbody>
-<tr><td>Project</td><td>{e(meta['project'])}</td></tr><tr><td>Technology</td><td>{e(', '.join(meta['stacks']) or 'not detected')}</td></tr>
+<tr><td>Project</td><td>{e(meta['project'])}</td></tr>{business_rows(profile_of(review), e)}<tr><td>Technology</td><td>{e(', '.join(meta['stacks']) or 'not detected')}</td></tr>
 <tr><td>Sub-projects</td><td>{e(', '.join(f"{p.get('path')} ({', '.join(p.get('stacks') or [])})" for p in meta.get('projects', [])) or '.')}</td></tr>
 <tr><td>AI review coverage</td><td>{len(review.get('reviewed') or [])} source files read in full</td></tr></tbody></table></div>
 {route_html}{mobile_html}"""))

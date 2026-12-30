@@ -1293,17 +1293,17 @@ def rating(shown, reviewed=True):
     return "No confirmed issues" if reviewed else "Not assessed"
 
 
-def compliance_rating(shown, gdpr_gaps, gdpr_assessed):
-    """Worst confirmed compliance finding, else what the GDPR checks saw. Never says "compliant"."""
+def compliance_rating(shown, gaps, assessed):
+    """Worst confirmed compliance finding, else what the compliance checks saw. Never says "compliant"."""
     rows = [f for f in shown if f.get("category") == "compliance" and f["status"] != "false-positive"]
     for sev, label in RATINGS:
         if any(f["severity"] == sev and f["status"] == "confirmed" for f in rows):
             return label
-    if gdpr_gaps:
-        return f"{gdpr_gaps} GDPR gap(s)"
+    if gaps:
+        return f"{gaps} gap(s)"
     if rows:
         return "Needs checking"
-    return "No gaps seen in code" if gdpr_assessed else "Not assessed"
+    return "No gaps seen in code" if assessed else "Not assessed"
 
 
 def logo_uri():
@@ -1614,9 +1614,8 @@ def cmd_report(a):
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
-    head, gaps = report_html.gdpr_status(review.get("gdpr"))
-    print(f"compliance: {compliance_rating(findings, gaps, bool(report_html.gdpr_checks(review.get('gdpr'))))}")
-    print(f"GDPR: {head}")
+    head, gaps, assessed = report_html.compliance_status(review)
+    print(f"compliance: {compliance_rating(findings, gaps, assessed)}\ncompliance checks: {head}")
     for g in coverage_gaps(scan["meta"], review):
         print(f"WARNING: {g}")
     for f in shown[:60]:
@@ -1893,15 +1892,30 @@ def cmd_selftest(_):
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])
-    gd = {"business": "Online pharmacy", "applies": "yes", "regions": [{"name": "EU", "evidence": "de.json"}],
-          "personal_data": ["<email>"], "checks": [{"id": "G1", "status": "fail", "title": "Consent", "evidence": "a.js:1"}, "junk"]}
-    page = render(scan, {"gdpr": gd}, [])
-    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "GDPR compliance" in page
-    assert "Not assessed" in render(scan, {}, []) and "no gaps visible" in render(scan, {"gdpr": {"checks": [{"status": "pass"}]}}, [])
+    import business, compliance
+    prof = business.build({"product": {"value": "Online pharmacy", "status": "known"},
+                           "countries": [{"name": "Germany", "status": "known", "evidence": "de.json"}],
+                           "data": ["<email>"], "signals": {"payments": {"value": True, "status": "assumed"}}})
+    rules, skipped = compliance.select(prof)
+    assert [(r["id"], r["state"]) for r in rules][:2] == [("gdpr", "Applies"), ("pci", "Likely")] and skipped, rules
+    ids = lambda profile: [r["id"] for r in compliance.select(profile)[0]]
+    assert ids(business.build({}))[0] == "gdpr" and compliance.select(business.build({}))[0][0]["state"] == "Please confirm"
+    given = business.build({"signals": {"payments": {"value": True, "status": "known"}}},
+                           [("project file", {"payments": False, "countries": "India, Jordan"})])
+    assert {"dpdp", "cert-in", "jordan", "pci"} <= set(ids(given)) and given["signals"]["payments"]["value"] is True, given
+    assert business.build("junk")["countries"] == [] and business.answer("live", "maybe") is None
+    cp = {"checks": [{"id": "P1", "status": "fail", "evidence": "a.js:1"}, "junk", {"id": "GDPR1", "status": "odd"}]}
+    rows = compliance.results(prof, cp)
+    assert len(rows) == len(compliance.check_list(rules)) and {r["status"] for r in rows} == {"fail", "not-verified"}
+    page = render(scan, {"profile": prof, "compliance": cp}, [])
+    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "PCI DSS v4.0.1" in page
+    assert "not legal advice" in page and "is compliant" not in page
+    assert "Not assessed" in render(scan, {}, [])
+    assert "no gaps visible" in render(scan, {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}]}}, [])
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"
-    assert compliance_rating([law("medium")], 0, True) == "Moderate" and compliance_rating([], 2, True) == "2 GDPR gap(s)"
+    assert compliance_rating([law("medium")], 0, True) == "Moderate" and compliance_rating([], 2, True) == "2 gap(s)"
     assert compliance_rating([], 0, False) == "Not assessed" and compliance_rating([], 0, True) == "No gaps seen in code"
     big = {**scan["meta"], "tooBig": ["a.js"]}
     assert check_state("A03", big, [], {"summary": {}})[0] == "PARTLY CHECKED"
@@ -1978,8 +1992,8 @@ def cmd_selftest(_):
         leak = f"const password = '{fake}'"
         Path(t, "scan.json").write_text(json.dumps({"meta": {**scan["meta"], "root": t}, "tools": [], "findings": []}))
         Path(t, "review.json").write_text(json.dumps({
-            "gdpr": {"business": leak, "checks": [{"id": "G1", "status": "fail", "title": "T", "evidence": leak},
-                                                  {"id": "G2", "status": "fail", "title": "U", "evidence": f"compose sets DB_PASS={fake}"}]},
+            "profile": {"product": {"value": leak}}, "compliance": {"checks": [{"id": "P1", "status": "fail", "evidence": leak},
+                                                  {"id": "P2", "status": "fail", "evidence": f"compose sets DB_PASS={fake}"}]},
             "summary": {"executive": leak}, "strengths": [leak], "manual_checks": [leak],
             "top_risks": [{"title": "R", "text": leak, "ids": ["A001"]}],
             "added": [{"rule": "r", "severity": "high", "title": leak, "file": "a.js", "line": 1, "trace": leak,
@@ -2074,10 +2088,10 @@ def cmd_selftest(_):
         assert not again({**ai, "file": "never-existed.ts"}, []) and again({**ai, "file": "never-existed.ts"}, [], read)
         assert not again({**leak, "file": "deleted.ts"}, [])
         wide = {**ai, "file": None}  # no file: Fixed only after a complete review of the whole project
-        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}) and not again(wide, [])
+        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"compliance"})}) and not again(wide, [])
         assert not again(wide, [], read, mode="diff", changedFiles=["src/o.ts"])
         assert not again(wide, [], read, ai={"focus": ["data"]}) and not again(wide, [], read, ai={"unread": 3})
-        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}), "an extra area does not make a review narrower"
+        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"compliance"})}), "an extra area does not make a review narrower"
         wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
         assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
         assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])

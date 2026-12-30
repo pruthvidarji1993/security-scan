@@ -1,0 +1,190 @@
+"""Which compliance rules to check, from the business profile. Selection is fixed code, not the AI's choice.
+`basis` says what each rule's dates and numbers rest on, checked 2026-12-30; a deadline that could not be read
+from a source is not stated. None of this is legal advice."""
+import json
+import re
+import sys
+
+CHECKED_ON = "2026-12-30"
+
+# Privacy controls every privacy law asks about in some form: judged once, shared by all of them.
+COMMON = [
+    ("P1", "Consent", "opt-in before non-essential processing and marketing, no pre-ticked boxes, consent stored and withdrawable"),
+    ("P2", "Cookies and tracking", "analytics, ads and tracking SDKs load only after consent"),
+    ("P3", "Privacy notice", "a privacy policy linked where data is collected"),
+    ("P4", "Access and data export", "a user can obtain their data in a usable format"),
+    ("P5", "Account and data deletion", "deletion reaches files, jobs and third parties, not only a soft-delete flag"),
+    ("P6", "Correction", "a user can fix their personal data"),
+    ("P7", "Retention", "data, logs and uploads are expired or purged"),
+    ("P8", "Data minimisation", "only data the feature needs is collected and returned by APIs"),
+    ("P9", "Security of personal data", "encryption in transit and at rest, password hashing, access control"),
+    ("P10", "Personal data in logs and URLs", "no personal data in logs, error trackers, analytics events or query strings"),
+    ("P11", "Third parties and transfers", "which services receive personal data, and where they process it"),
+    ("P12", "Audit logs and breach detection", "access to personal data and admin actions are logged; alerting"),
+]
+
+NOT_READ = "Dates and deadlines were not checked against a source. Confirm the current law with a lawyer."
+
+
+def pack(name, basis, *checks, privacy=False):
+    return {"name": name, "basis": basis, "checks": list(checks), "privacy": privacy}
+
+
+PACKS = {
+    "gdpr": pack("GDPR / UK GDPR", "Article numbers only; the official text was not re-read for this version.",
+                 ("GDPR1", "Special category data (Art. 9)", "health, biometric, religion and similar data: explicit consent and extra protection"),
+                 ("GDPR2", "Children (Art. 8)", "age gate or parental consent when children can use it"),
+                 ("GDPR3", "Breach notification (Art. 33)", "something that would let the team notice and report a breach"), privacy=True),
+    "dpdp": pack("India DPDP Act 2023 and Rules 2025",
+                 "Secondary source (Wikipedia): most duties of companies appear to start on 13 May 2027. A child is anyone under 18.",
+                 ("DPDP1", "Children under 18", "verifiable parental consent; no tracking or targeted advertising aimed at children"),
+                 ("DPDP2", "Breach notification", "a way to tell the Data Protection Board and affected people"), privacy=True),
+    "cert-in": pack("India CERT-In directions (April 2022)",
+                    "Secondary source (law firm note): report incidents within 6 hours; keep logs 180 days, in India.",
+                    ("CERT1", "Incident reporting", "alerting and a documented path to report within 6 hours"),
+                    ("CERT2", "Log retention", "system and application logs kept for at least 180 days"),
+                    ("CERT3", "Clock synchronisation", "servers synchronise time (NTP)")),
+    "jordan": pack("Jordan Personal Data Protection Law (No. 24 of 2023)", NOT_READ,
+                   ("JO1", "Sensitive data and transfers abroad", "consent for sensitive data; where data leaves Jordan"), privacy=True),
+    "uae": pack("UAE Personal Data Protection Law (Decree-Law 45 of 2021)",
+                NOT_READ + " Free zones such as DIFC and ADGM have their own laws.",
+                ("AE1", "Transfers abroad", "where personal data leaves the UAE"), privacy=True),
+    "saudi": pack("Saudi Personal Data Protection Law", NOT_READ,
+                  ("SA1", "Transfers abroad", "where personal data leaves Saudi Arabia"), privacy=True),
+    "ccpa": pack("California CCPA / CPRA", NOT_READ + " It applies only above certain business thresholds.",
+                 ("CA1", "Opt out of sale or sharing", "a 'do not sell or share' control when data goes to advertisers"), privacy=True),
+    "other-privacy": pack("Local data protection law", "No rule set for this country yet. " + NOT_READ, privacy=True),
+    "pci": pack("PCI DSS v4.0.1", "Version read from pcisecuritystandards.org. Requirements are summarised, not the full standard.",
+                ("PCI1", "Card data handling", "card number and CVV go straight to the payment provider (hosted fields); never stored or logged"),
+                ("PCI2", "Payment page scripts", "scripts on payment pages are limited and controlled"),
+                ("PCI3", "Access and logging", "strong authentication for staff; access to payment functions is logged")),
+    "hipaa": pack("US HIPAA", "45 CFR 164.404 (Cornell LII): tell affected people within 60 days of discovering a breach. "
+                  "It applies to covered entities and their business associates.",
+                  ("HIPAA1", "Access to health data", "unique users, least privilege, automatic logoff"),
+                  ("HIPAA2", "Audit trail", "reads and changes of health data are logged"),
+                  ("HIPAA3", "Encryption and vendors", "encrypted in transit and at rest; vendors that receive health data")),
+    "health": pack("Local health data rules", NOT_READ,
+                   ("H1", "Protection of health data", "stricter access, logging and encryption for health records")),
+    "coppa": pack("US COPPA (children under 13)", "The amended rule's compliance date was not checked. " + NOT_READ,
+                  ("COPPA1", "Parental consent", "verifiable parental consent before collecting data from children under 13"),
+                  ("COPPA2", "Children's data", "no behavioural advertising; limited collection and retention")),
+    "eu-ai": pack("EU AI Act", "Secondary source (artificialintelligenceact.eu): banned practices apply since 2 Feb 2025, most other "
+                  "rules since 2 Aug 2026, listed high-risk uses from 2 Dec 2027.",
+                  ("AI1", "Telling people about AI", "users are told when they talk to AI; AI-made content is marked"),
+                  ("AI2", "Risk level of the AI use", "uses such as hiring, credit, education or health scoring may be high-risk"),
+                  ("AI3", "Human oversight and logs", "people can review and override decisions; AI actions are logged")),
+    "accessibility": pack("Accessibility (WCAG 2.2; European Accessibility Act in the EU)",
+                          "WCAG 2.2 read from w3.org. Secondary source (Wikipedia): the EAA applies since 28 June 2025; very small firms are exempt.",
+                          ("A11Y1", "Text alternatives and names", "images, icon buttons and inputs have accessible names"),
+                          ("A11Y2", "Keyboard use", "everything works with a keyboard and focus is visible"),
+                          ("A11Y3", "Structure and contrast", "headings, page language, readable colour contrast")),
+}
+
+_EU = ("eu europe eea austria belgium bulgaria croatia cyprus czechia czech-republic denmark estonia finland france "
+       "germany greece hungary ireland italy latvia lithuania luxembourg malta netherlands poland portugal romania "
+       "slovakia slovenia spain sweden iceland liechtenstein norway uk united-kingdom great-britain england scotland "
+       "wales european-union").split()
+REGIONS = {**{n: "gdpr" for n in _EU}, "india": "india", "jordan": "jordan", "uae": "uae", "united-arab-emirates": "uae",
+           "saudi": "saudi", "saudi-arabia": "saudi", "ksa": "saudi", "usa": "usa", "us": "usa", "united-states": "usa",
+           "united-states-of-america": "usa", "california": "california"}
+
+
+def region(name):
+    n = re.sub(r"\(.*?\)", "", name.lower()).replace(".", "").strip()
+    return REGIONS.get("-".join(n.split()))
+
+
+def select(profile):
+    """(rules, not_selected). rules: [{id, name, basis, state, reason}], state = Applies, Likely or Please confirm."""
+    countries, signals = (profile or {}).get("countries", []), (profile or {}).get("signals", {})
+    found = {}  # region -> (known?, country names)
+    others = []
+    for c in countries:
+        r = region(c["name"])
+        if not r:
+            others.append(c)
+            continue
+        for r in ([r] if r != "california" else ["california", "usa"]):
+            known, names = found.get(r, (False, []))
+            found[r] = (known or c["status"] == "known", names + [c["name"]])
+    rules, skipped = [], []
+
+    def add(pid, state, reason):
+        rules.append({"id": pid, "name": PACKS[pid]["name"], "basis": PACKS[pid]["basis"], "state": state, "reason": reason})
+
+    def by_region(pid, r):
+        if r in found:
+            known, names = found[r]
+            add(pid, "Applies" if known else "Likely", f"Users in {', '.join(names)} ({'stated' if known else 'assumed from the code'})")
+
+    for pid, r in (("gdpr", "gdpr"), ("dpdp", "india"), ("cert-in", "india"), ("jordan", "jordan"), ("uae", "uae"),
+                   ("saudi", "saudi"), ("ccpa", "california")):
+        by_region(pid, r)
+    if "usa" in found and "california" not in found:
+        add("ccpa", "Please confirm", "Users in the US: it applies if some are in California")
+    if others:
+        add("other-privacy", "Please confirm", "Users in " + ", ".join(c["name"] for c in others))
+    if not countries:
+        add("gdpr", "Please confirm", "No country is known, so GDPR is used as a general privacy baseline")
+
+    def signal(k):
+        s = signals.get(k) or {}
+        return s.get("value"), s.get("status"), s.get("evidence", "")
+
+    def by_signal(pid, k, what, extra=True):
+        value, status, evidence = signal(k)
+        if value and extra:
+            add(pid, "Applies" if status == "known" else "Likely", f"The product {what}. {evidence}".strip())
+        elif value is None and extra:
+            add(pid, "Please confirm", f"Not known whether the product {what}")
+        else:
+            skipped.append(f"{PACKS[pid]['name']}: " + (f"nothing shows that the product {what}" if not value
+                                                        else "no users seen in the country it covers"))
+
+    by_signal("pci", "payments", "takes payments")
+    by_signal("hipaa", "health", "handles health data", "usa" in found)
+    if signal("health")[0] and "usa" not in found:
+        add("health", "Please confirm", "The product handles health data")
+    by_signal("coppa", "children", "can be used by children", "usa" in found)
+    by_signal("eu-ai", "ai", "has AI features", "gdpr" in found)
+    value, status, evidence = signal("public_web")
+    if value:
+        add("accessibility", "Likely" if "gdpr" in found else "Please confirm", f"The product has a public website. {evidence}".strip())
+    else:
+        skipped.append(f"{PACKS['accessibility']['name']}: no public website seen")
+    return rules, skipped
+
+
+def check_list(rules):
+    """[(id, title, look_for)] the AI must answer for these rules."""
+    out = list(COMMON) if any(PACKS[r["id"]]["privacy"] for r in rules) else []
+    return out + [c for r in rules for c in PACKS[r["id"]]["checks"]]
+
+
+def results(profile, data):
+    """Every selected check with the AI's answer. One it did not answer is "not-verified", never left out."""
+    rows = data.get("checks") if isinstance(data, dict) else None
+    got = {str(c.get("id")): c for c in rows if isinstance(c, dict)} if isinstance(rows, list) else {}
+    out = []
+    for cid, title, _ in check_list(select(profile)[0]):
+        c = got.get(cid, {})
+        status = c.get("status") if c.get("status") in ("pass", "fail", "not-verified", "not-applicable") else "not-verified"
+        ids = c.get("findings") if isinstance(c.get("findings"), list) else []
+        out.append({"id": cid, "title": title, "status": status, "evidence": str(c.get("evidence") or ("" if c else "The review did not answer this check.")),
+                    "fix": str(c.get("fix") or ""), "findings": [str(i) for i in ids[:10]]})
+    return out
+
+
+def prompt(profile, instructions):
+    rules = select(profile)[0]
+    return (instructions + "\n\n## Rules selected for this product\n\n"
+            + "\n".join(f"- {r['name']}: {r['state']} - {r['reason']}" for r in rules)
+            + "\n\n## Checks (answer every id)\n\n| id | title | look for |\n|----|-------|----------|\n"
+            + "\n".join(f"| {c} | {t} | {l} |" for c, t, l in check_list(rules)))
+
+
+if __name__ == "__main__":  # for the /secure-review skill: compliance.py <review.json> prints the checks to answer
+    from pathlib import Path
+    import business
+    review = json.loads(Path(sys.argv[1]).read_text())
+    print(prompt(business.build(review.get("profile")), ""))

@@ -53,13 +53,28 @@ ask for a full rescan with `--full`), so repeat scans are fast and, for the AI r
   `git fetch` first to include what others pushed.
 - **No git history** (a zip download, or a repo with no commits): the folder is scanned as it is.
 
-## GDPR compliance
+## Business context and compliance
 
-The **GDPR** review area (part of every AI review, Quick and In-Depth, in the same scan command) works out from the code what the business is
-and which regions it serves, whether GDPR applies, and checks consent, cookies, privacy notice, access and export,
-erasure, correction, retention, minimisation, sensitive data, children, security, logging, third parties and breach
-detection. The report shows each as PASS, gap, or cannot tell from code, with evidence. It is not legal advice or
-a certification.
+Every AI review first works out what the product is: industry, countries, users, roles, main flows, sensitive data,
+and whether it takes payments, handles health or children's data, uses AI or has a public website. Each fact is marked
+**Known** (stated in the repo or by you) or **Assumed** (inferred from the code). The bug-finding rounds get this as
+background.
+
+In a terminal it asks up to four short questions when the repo does not say, once per project. For CI, add an optional
+`.security-scan.json` to the project:
+
+```json
+{"industry": "pharmacy", "countries": ["India", "Jordan"], "users": "patients and pharmacists",
+ "payments": true, "health": true, "children": false, "ai": false, "public_web": true, "live": true}
+```
+
+The project file is treated as untrusted: it can add a rule, but `false` cannot switch off what the code shows.
+
+The **Compliance** review area chooses rules from those facts: GDPR, India DPDP and CERT-In, Jordan, UAE and Saudi
+data protection, California, PCI DSS, HIPAA, COPPA, the EU AI Act and accessibility. Each rule shows **Applies**,
+**Likely** or **Please confirm**, the reason, what was seen in the code, the gap and linked findings, and what its
+dates rest on. Jordan, UAE and Saudi rules are basic checks only: their dates and deadlines were not verified.
+It is not legal advice or a certification.
 
 ## What gets scanned
 
@@ -118,10 +133,10 @@ with **All** and **Skip (none)**; `n` also means none.
    container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
    Secret scanning (gitleaks). Enter = all three.
 3. **AI review depth** (asked for 2 and 3, before the areas question): 1) **Quick** - fast check: authorization,
-   data security, key management and GDPR only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
+   data security, key management and compliance only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
    all seven areas, today's default; 3) **Custom** - choose areas and model yourself. Enter = In-Depth.
 4. **AI code review by area** (uses tokens; only asked if you picked Custom above): Authentication, Authorization,
-   Data security, Endpoint, Confidentiality, Key management, GDPR. Enter = all seven.
+   Data security, Endpoint, Confidentiality, Key management, Compliance. Enter = all seven.
 5. **Model** (only if an area is selected; skipped for Quick, which always uses sonnet): machine default, sonnet or opus.
 
 If you pass `--no-ai`, `--types`, `--focus`, `--model` or `--speed`, the question(s) they answer are not
@@ -141,8 +156,8 @@ Add these after the command (or after the path). Any option skips the question i
 |---|---|
 | `--full` | Check the whole project, not just what changed |
 | `--types sast,sca,secrets` | Scanners to run (or `none`). Add `ai` to also review every area |
-| `--focus authn,authz,data,endpoint,confidentiality,keys,gdpr` | AI review areas (or `none`) |
-| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/GDPR, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
+| `--focus authn,authz,data,endpoint,confidentiality,keys,compliance` | AI review areas (or `none`) |
+| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/compliance, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
 | `--model sonnet` | Model for the Claude review (any name `claude` accepts) |
 | `--branch latest\|current\|<name>` | Branch to scan (default `current`: your checkout) |
 | `--no-ai` | No Claude review (free, but less thorough) |
@@ -191,7 +206,7 @@ Without `--fail-on` the step passes even when findings exist. To fail the build,
 
 - **Overall risk** is the worst confirmed security problem: Critical, High, Moderate, Low, or
   No confirmed issues. A confirmed Critical or High compliance problem raises it too.
-- **Compliance** is rated separately: the worst confirmed compliance finding, or the number of GDPR gaps.
+- **Compliance** is rated separately: the worst confirmed compliance finding, or the number of compliance gaps.
 - **Security score** (0 to 100) covers security findings only: Critical 20, High 8, Medium 3, Low 1 points, repeats
   add less, unconfirmed count half. With a confirmed High it is at most 74, with a confirmed Critical at most 49.
 - Each finding says where it is (`file:line`), how someone could exploit it, and how to fix it.
@@ -231,7 +246,7 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
   you pick another model or effort, and the periodic full scan (`full_scan_every_days`) reads everything.
 - A round holds at most 40 files and 250 KB of code.
 - Rounds run at `medium` effort, whatever your own Claude setting is.
-- The GDPR assessment is reused only while the source code is identical (and for at most 30 days); the report
+- The compliance assessment is reused only while the source code is identical (and for at most 30 days); the report
   shows the date it was made.
 - `--full` ignores all of this and reads everything again.
 
@@ -308,7 +323,8 @@ Then edit [`config.json`](config.json):
 | `review_second_check` | A second Claude pass tries to disprove each Critical and High finding (default `true`) |
 | `review_batch_kb` | Most code per round (default 250) |
 | `review_effort` | Claude effort per round: `low`, `medium` (default), `high`; `""` = your own setting |
-| `gdpr_every_days` | Longest a GDPR assessment of unchanged code is reused (default 30). `0` = every run |
+| `compliance_every_days` | Longest a compliance assessment of unchanged code is reused (default 30). `0` = every run |
+| `profile_every_days` | Longest the business profile is reused (default 30) |
 | `branch` | `current` (default, your checkout), `latest` (the branch with the newest commit), or a branch name |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 

@@ -102,8 +102,10 @@ stack-specific checks were not available.
   it, and severity. Read entry points first (routes, API handlers, middleware,
   auth, config) - do not read the whole repo.
 
-**GDPR.** After the code review, follow `references/gdpr.md` over the whole repo (region and business from the
-code, then every check) and put its JSON under `"gdpr"` in `review.json`.
+**Business and compliance.** First describe the business and put it under `"profile"` in `review.json`, in the
+shape shown by `PROMPT` in `scripts/business.py`. After the code review, run
+`python3 <skill dir>/scripts/compliance.py <out>/review.json` to print the rules and checks that apply, follow
+`references/compliance.md`, and put its JSON under `"compliance"`.
 
 ## 3. Verify - every finding, before it is reported
 
