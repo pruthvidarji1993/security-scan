@@ -1,6 +1,6 @@
 ---
 name: secure-review
-description: Standalone security review for any repository. Detects the stack (Next.js, React, Node API, Python with Django/Flask/FastAPI, PHP, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), installs pinned scanners on first use, runs them, adds an AI review of what scanners cannot see (access control, IDOR, mass assignment, session, SSRF, CSRF, file upload, injection, migrations, N+1, API versioning, platform risks), verifies every finding, and writes a developer findings list plus a self-contained HTML client report mapped to OWASP Top 10. Run manually with /secure-review [diff|full|deps] [--base <ref>].
+description: Standalone security review for any repository. Detects the stack (Next.js, React, Node API, Python with Django/Flask/FastAPI, PHP, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), installs pinned scanners on first use, runs them, adds an AI review of what scanners cannot see (access control, IDOR, mass assignment, session, SSRF, CSRF, file upload, injection, migrations, N+1, API versioning, platform risks), verifies every finding, and writes a developer findings list plus a self-contained HTML client report mapped to OWASP Top 10:2025, API Top 10 and LLM Top 10. Run manually with /secure-review [diff|full|deps] [--base <ref>].
 argument-hint: '[diff|full|deps] [--base <ref>]'
 disable-model-invocation: true
 ---
@@ -203,7 +203,8 @@ A verdict may set `title`, `fix`, `trace` and `exploit` when the scanner's raw w
 `status` is `confirmed`, `suspicion` or `false-positive`; findings with no
 verdict show as `unverified`. Rule keys are `<source>:<rule>` exactly as in
 `scan.json`. `added` holds the AI review's verified findings; `owasp` is the
-2021 id (`A01`-`A10`). For a mobile project (`flutter`, `react-native`, `android`, `ios`) also set
+2021 id (`A01`-`A10`); the report converts it to Top 10:2025. Set `owasp2025`, `api` and `llm` as `general.md`
+says when they apply. For a mobile project (`flutter`, `react-native`, `android`, `ios`) also set
 `"mobile"` to the OWASP Mobile Top 10 (2024) id (`M1`-`M10`); the report then shows a separate
 Mobile Top 10 table. Privacy, licensing and other client-facing compliance
 observations (see `general.md`) go in `added` with `"category": "compliance"`;

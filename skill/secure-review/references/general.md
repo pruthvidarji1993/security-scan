@@ -192,3 +192,21 @@ compliance section, not as code defects.
 - Terraform/CloudFormation/Kubernetes: public storage buckets, security groups
   open to `0.0.0.0/0` on admin or database ports, containers running
   privileged, secrets in plain manifests instead of a secret store.
+
+## API and LLM categories
+
+When a finding fits, also set `"api"` (OWASP API Security Top 10 2023) and `"llm"` (OWASP Top 10 for LLM
+Applications 2026) on it.
+
+- API1 object level authorization, API2 authentication, API3 object property level authorization (mass assignment,
+  extra fields returned), API4 unrestricted resource consumption, API5 function level authorization, API6 abuse of a
+  sensitive business flow, API7 SSRF, API8 misconfiguration, API9 inventory (old or undocumented endpoints), API10
+  unsafe use of another API's data.
+- LLM01 prompt injection, LLM02 sensitive information disclosure, LLM03 excessive agency (tools or permissions beyond
+  need), LLM04 supply chain, LLM05 data and model poisoning, LLM06 unbounded consumption (no limits on calls, tokens
+  or cost), LLM07 misinformation relied on without a check, LLM08 hidden context exposure (system prompt or other
+  hidden context leaks), LLM09 vector and embedding weaknesses (one tenant's data retrieved for another), LLM10
+  improper output handling (model output used as HTML, SQL, a command or a URL without checks).
+
+Errors and unusual conditions (A10:2025): failing open, swallowed errors that skip a check, missing handling that
+crashes the service, details leaked in error messages. Set `"owasp2025": "A10"` on such a finding.

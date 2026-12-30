@@ -10,6 +10,7 @@ from pathlib import Path
 
 import business
 import compliance
+import standards
 
 SEV_LABEL = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low", "info": "Informational"}
 SEV_CLASS = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "info": "informational"}
@@ -539,7 +540,11 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 ("Repository", e(meta["project"])), ("Category", e(category_of(f))), ("Who can use it", e(f.get("who") or "Not assessed")),
                 ("Confidence", e(conf)), ("Risk type", e(", ".join(f["risk_type"]) if isinstance(f.get("risk_type"), list) else f.get("risk_type") or "Not assessed")),
                 ("Effort to fix", (e(EFFORT.get(eff, "Not estimated")) + (" · <strong>Quick Win</strong>" if quick(f) else ""))),
-                ("OWASP Top 10:2021", e(f"{f['owasp']} {sr.OWASP.get(f['owasp'], '')}") if f.get("owasp") else "Not mapped")]
+                ("OWASP Top 10:2025", e(f"{w} {standards.WEB_2025[w]}") if (w := standards.web(f)) else "Not mapped")]
+        for label, key, names in (("OWASP API Top 10:2023", standards.api(f), standards.API_2023),
+                                  ("OWASP LLM Top 10:2026", standards.llm(f), standards.LLM_2026)):
+            if key:
+                rows.append((label, e(f"{key} {names[key]}")))
         if mroots and sr.mobile_category(f) and in_mobile(f):
             rows.append(("OWASP Mobile 2024", e(f"{sr.mobile_category(f)} {sr.MOBILE.get(sr.mobile_category(f), '')}")))
         if f.get("carried"):
@@ -649,8 +654,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 
     # Appendices
     owasp_rows = ""
-    for k, v in sr.OWASP.items():
-        hit = [f for f in security if f.get("owasp") == k]
+    for k, v in standards.WEB_2025.items():
+        hit = [f for f in security if standards.web(f) == k]
         if any(f["status"] == "confirmed" for f in hit):
             st, note = "FAIL", f"{len(hit)} finding(s): " + ", ".join(link(f) for f in hit[:6])
         elif hit:
@@ -658,7 +663,23 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         else:
             st, note = sr.check_state(k, meta, scan["tools"], review)
         owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.replace(' ', '-')}'><strong>{st}</strong></td><td>{note}</td></tr>"
-    unmapped = sum(not f.get("owasp") for f in security)
+    unmapped = sum(not standards.web(f) for f in security)
+
+    def top10(title, names, of):
+        """A second list: what was found per row. A row without a finding says how far the review looked."""
+        none = "Not checked" if not reviewed else "Partly checked" if sr.limited_review(meta, review) else "No finding reported"
+        body = "".join(
+            f"<tr><td>{k}</td><td>{e(v)}</td><td>{', '.join(link(f) for f in hit[:8]) if (hit := [f for f in security if of(f) == k]) else none}</td></tr>"
+            for k, v in names.items())
+        return (f"<h3>{title}</h3><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>ID</th>"
+                f"<th scope='col'>Category</th><th scope='col'>Findings</th></tr></thead><tbody>{body}</tbody></table></div>"
+                f"<p class='kpi-note'>{sum(of(f) is None for f in security)} security finding(s) are not mapped to this list. "
+                "No finding reported is not proof that the area is secure.</p>")
+    more = ""
+    if sr.SERVER_STACKS & set(meta["stacks"]):
+        more += top10("OWASP API Security Top 10 (2023)", standards.API_2023, standards.api)
+    if ((profile_of(review) or {}).get("signals", {}).get("ai") or {}).get("value") or any(map(standards.llm, security)):
+        more += top10("OWASP Top 10 for LLM Applications (2026)", standards.LLM_2026, standards.llm)
     pk = [f for f in security if f["source"] in PACKAGE_SOURCES or "npm" in f.get("rule", "") or f.get("owasp") == "A06"]
     pk_html = ("<h3>B. Packages to update</h3><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Finding</th><th scope='col'>Rating</th>"
                "<th scope='col'>Where</th><th scope='col'>Update</th></tr></thead><tbody>" + "".join(
@@ -671,9 +692,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 {''.join(f"<tr><td>{e(t['tool'])}</td><td>{e(sr.TOOL_DESC.get(t['tool'], ''))}</td><td>{e(t['status'])}, {t['count']} raw result(s)</td></tr>" for t in scan['tools'])}
 <tr><td>AI code review</td><td>{e(ai_note)}</td><td>{'ran' if reviewed else 'skipped'}</td></tr></tbody></table></div>
 {pk_html}
-<h3>C. Checklist status (OWASP Top 10, 2021)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. PARTLY CHECKED: nothing found, but a part was not checked. NOT CHECKED: not part of this run.{' This scan looked only at the changed files.' if meta['mode'] == 'diff' else ''}</p>
+<h3>C. Checklist status (OWASP Top 10, 2025)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. PARTLY CHECKED: nothing found, but a part was not checked. NOT CHECKED: not part of this run.{' This scan looked only at the changed files.' if meta['mode'] == 'diff' else ''}</p>
 <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Note</th></tr></thead><tbody>{owasp_rows}</tbody></table></div>
-<p class="kpi-note">{unmapped} finding(s) are not mapped to an OWASP category.</p>
+<p class="kpi-note">{unmapped} finding(s) are not mapped to an OWASP category.</p>{more}
 <h3>D. All findings</h3><div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Severity</th><th scope="col">Title</th><th scope="col">Location</th><th scope="col">Effort</th></tr></thead><tbody>{all_rows}</tbody></table></div>
 <h3>E. Words used in this report</h3><div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Word</th><th scope="col">Meaning</th></tr></thead><tbody>{''.join(f'<tr><td>{e(a)}</td><td>{e(b)}</td></tr>' for a, b in GLOSSARY)}</tbody></table></div>"""))
 

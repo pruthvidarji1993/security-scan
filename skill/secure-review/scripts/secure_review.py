@@ -1190,7 +1190,7 @@ def cmd_scan(a):
 
 # Wording and detail a verdict may add to a finding (the report shows each one when present).
 REVIEW_FIELDS = ("title", "fix", "trace", "exploit", "who", "effort", "confidence", "risk_type", "why", "verify",
-                 "before", "after", "others", "topic")
+                 "before", "after", "others", "topic", "owasp2025", "api", "llm")
 
 
 def merge(scan, review):
@@ -1222,10 +1222,11 @@ _ALL = set(FOCUS_AREAS)
 # Category -> (AI areas that must all be reviewed, scanners that check it on their own). An empty first set means
 # the AI review does not check it (known CVEs); an empty second set means scanners cannot.
 COVERAGE = {
-    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep"}), "A03": ({"data"}, {"semgrep"}),
-    "A04": (_ALL, set()), "A05": ({"keys"}, {"semgrep", "iac-checks"}),
-    "A06": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A07": ({"authn"}, set()),
-    "A08": (_ALL, set()), "A09": ({"confidentiality"}, set()), "A10": ({"endpoint"}, set()),
+    # web rows are OWASP Top 10:2025 ids (standards.py), M rows are Mobile Top 10
+    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep", "iac-checks"}),
+    "A03": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A04": ({"keys"}, {"semgrep"}),
+    "A05": ({"data"}, {"semgrep"}), "A06": (_ALL, set()), "A07": ({"authn"}, set()), "A08": (_ALL, set()),
+    "A09": ({"confidentiality"}, set()), "A10": (_ALL, set()),
     "M1": ({"authn", "keys"}, set()), "M2": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}),
     "M3": ({"authn", "authz"}, set()), "M4": ({"data"}, set()),
     "M5": ({"endpoint", "data"}, {"flutter-checks", "native-config-checks"}), "M6": ({"confidentiality"}, set()),
@@ -1910,16 +1911,16 @@ def cmd_selftest(_):
     state = lambda cat, tools, rv, **m: check_state(cat, {**m0, **m}, tools, rv)[0]
     secrets_only, sg = [tool("gitleaks", ".", "ran")], tool("semgrep", ".", "ran")
     assert {state(k, secrets_only, {}) for k in OWASP} == {"NOT CHECKED"}
-    assert state("A03", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
-    assert state("A05", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
-    assert state("A05", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
+    assert state("A05", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
+    assert state("A02", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
+    assert state("A02", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
     full_rv = {"routes": [{"path": "/"}]}
-    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A06"}, "the AI review does not check known CVEs"
+    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A03"}, "the AI review does not check known CVEs"
     assert state("A01", [], {"summary": {}}) == "PARTLY CHECKED"  # no route list: access control is not a pass
     quick = {"ai": {"focus": ["authz", "data", "keys"], "unread": 0}}
     assert state("A07", [], full_rv, **quick) == "NOT CHECKED" and state("A01", [], full_rv, **quick) == "PARTLY CHECKED"
-    assert state("A03", [], full_rv, **quick) == "PASS"
-    assert state("A03", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
+    assert state("A05", [], full_rv, **quick) == "PASS"
+    assert state("A05", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
     page_q = render({**scan, "findings": [], "meta": {**m0, **quick}}, full_rv, [])
     assert "Not reviewed: Authentication, Endpoints, Confidentiality" in page_q and "This was a limited review" in page_q
     assert "This was a limited review" not in render({**scan, "findings": [], "meta": m0}, full_rv, [])
@@ -1963,13 +1964,20 @@ def cmd_selftest(_):
         names = [f"m{i}.js" for i in range(20)] + ["huge.js"]
         assert [f["rule"] for f in health.code_health(d, names)] == ["very-large-files", "no-tests"]
         assert [f["rule"] for f in health.code_health(d, names + ["tests/a.js"])] == ["very-large-files"]
+    import standards
+    assert [standards.web({"owasp": o}) for o in ("A01", "A02", "A03", "A05", "A06", "A10")] == ["A01", "A04", "A05", "A02", "A03", "A01"]
+    assert standards.web({"owasp": "A05", "cwe": "CWE-209"}) == "A10" and standards.web({}) is None
+    assert standards.api({"cwe": "CWE-639"}) == "API1" and standards.api({"api": "API99"}) is None
+    f3 = {**finding("ai", "x", "high", "T", "a.js", 1, owasp="A03", cwe="CWE-89"), "status": "confirmed", "llm": "LLM01"}
+    page3 = render({**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}, {"summary": {}}, [f3])
+    assert "A05 Injection" in page3 and "API Security Top 10" in page3 and "LLM01 Prompt Injection" in page3 and "2021" not in page3
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"
     assert compliance_rating([law("medium")], 0, True) == "Moderate" and compliance_rating([], 2, True) == "2 gap(s)"
     assert compliance_rating([], 0, False) == "Not assessed" and compliance_rating([], 0, True) == "No gaps seen in code"
     big = {**scan["meta"], "tooBig": ["a.js"]}
-    assert check_state("A03", big, [], {"summary": {}})[0] == "PARTLY CHECKED"
+    assert check_state("A05", big, [], {"summary": {}})[0] == "PARTLY CHECKED"
     assert any("200 KB" in g for g in coverage_gaps(big, {"summary": {}})) and any("200 KB" in g for g in coverage_gaps(big, {}))
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
     assert "route inventory" in render(srv, {"summary": {}}, []) and "route inventory" not in render(srv, {"routes": [{"method": "GET", "path": "/", "auth": "none"}]}, [])

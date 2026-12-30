@@ -82,7 +82,7 @@ It picks the right checks for your project by itself. You do not choose a platfo
 
 | Your project | Security standard used in the report | What it looks at |
 |---|---|---|
-| Web app or API (Next.js, React, Node, Django, Flask, FastAPI, PHP/Laravel, Java/Kotlin services) | **OWASP Top 10 (2021)** | Injection, broken login and access control, weak crypto, misconfiguration, vulnerable libraries |
+| Web app or API (Next.js, React, Node, Django, Flask, FastAPI, PHP/Laravel, Java/Kotlin services) | **OWASP Top 10 (2025)**, plus **API Security Top 10 (2023)** for server projects and **LLM Top 10 (2026)** for projects with AI features | Injection, broken login and access control, weak crypto, misconfiguration, vulnerable libraries |
 | Mobile app (Flutter, React Native, Android, iOS) | **OWASP Top 10 + OWASP Mobile Top 10 (2024)**: a second table, M1 to M10 | Insecure storage, cleartext HTTP, debuggable builds, hardcoded keys, weak crypto, risky libraries, and **rooted-device / jailbreak detection** (M7) |
 | Any project | Secrets and dependencies | Passwords and keys in code and git history, libraries with known vulnerabilities, risky dependency setups |
 | Any project (optional, uses Claude tokens) | Claude code review | What tools miss: users seeing other users' data, missing login checks, forged tokens |
