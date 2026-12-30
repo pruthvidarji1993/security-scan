@@ -1388,6 +1388,23 @@ def _mask_quoted(text):
     return text
 
 
+# NAME=value inside a sentence (evidence such as "compose sets DB_PASS=..."): upper-case names only, so prose stays
+_ENV_ASSIGN = re.compile(r"\b([A-Z0-9_]{0,40}(?:PASSWORD|PASSWD|PASS|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[A-Z0-9_]{0,40}"
+                         r"(?:=|:\s?(?=[^\s,;]{0,200}\d)))(?![$<{\[\"'`])([^\s\"'`,;)]{3,200})")
+# Locations and ids, not text: masking them would break links and the history
+_NOT_TEXT = {"file", "path", "id", "ids", "ref", "reviewed", "dropped_ids", "rule", "source", "loc"}
+
+
+def mask_all(value, file=""):
+    """mask_secrets() on every text inside a finding or a review."""
+    if isinstance(value, dict):
+        return {k: v if k in _NOT_TEXT else mask_all(v, value.get("file") if isinstance(value.get("file"), str) else file)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_all(v, file) for v in value]
+    return mask_secrets(value, file) if isinstance(value, str) else value
+
+
 def mask_secrets(text, file=""):
     """Replace secret values in a piece of source code. `file` decides if values without quotes count (config files)."""
     if not text:
@@ -1396,6 +1413,7 @@ def mask_secrets(text, file=""):
     if _CONFIG_FILE.search(file or ""):
         text = "\n".join(m[1] + "[redacted]" if (m := _PLAIN_SECRET.match(l)) and not _REFERENCE.match(m[2]) else l
                          for l in text.split("\n"))
+    text = _ENV_ASSIGN.sub(lambda m: m[1] + "[redacted]", text)
     return _TOKEN_FORMATS.sub("[redacted]", text)
 
 
@@ -1556,12 +1574,11 @@ def cmd_report(a):
         scan_number = hist.get("scans", 0) + 1
         history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
     report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
-    for f in merged:
-        for k in ("detail", "before", "after"):  # scanners and the review quote code here too
-            if isinstance(f.get(k), str):
-                f[k] = mask_secrets(f[k], f.get("file"))
-    findings = redact(merged, secrets)
-    fixed = redact(fixed, secrets)
+    # scanners and the review quote code in any text field; history (saved above) keeps the original for matching
+    findings = redact([mask_all({k: v for k, v in f.items() if k != "evidence"}) | {k: f[k] for k in ("evidence",) if k in f}
+                       for f in merged], secrets)
+    fixed = redact(mask_all(fixed), secrets)
+    review = mask_all(review)
     (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
@@ -1915,6 +1932,24 @@ def cmd_selftest(_):
             cmd_report(argparse.Namespace(dir=t, history=None))
         page_s = Path(t, "report.html").read_text()
         assert fake not in page_s and "POSTGRES_PASSWORD: [redacted]" in page_s
+    with tempfile.TemporaryDirectory() as t:  # no text of the review reaches the report unmasked
+        Path(t, "a.js").write_text("x\n")
+        leak = f"const password = '{fake}'"
+        Path(t, "scan.json").write_text(json.dumps({"meta": {**scan["meta"], "root": t}, "tools": [], "findings": []}))
+        Path(t, "review.json").write_text(json.dumps({
+            "gdpr": {"business": leak, "checks": [{"id": "G1", "status": "fail", "title": "T", "evidence": leak},
+                                                  {"id": "G2", "status": "fail", "title": "U", "evidence": f"compose sets DB_PASS={fake}"}]},
+            "summary": {"executive": leak}, "strengths": [leak], "manual_checks": [leak],
+            "top_risks": [{"title": "R", "text": leak, "ids": ["A001"]}],
+            "added": [{"rule": "r", "severity": "high", "title": leak, "file": "a.js", "line": 1, "trace": leak,
+                       "exploit": leak, "fix": leak, "note": leak, "detail": leak}]}))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            cmd_report(argparse.Namespace(dir=t, history=None))
+        page_g = Path(t, "report.html").read_text()
+        assert fake not in page_g and fake not in printed.getvalue() and "compose sets DB_PASS=[redacted]" in page_g
+    for line in ("Set DB_PASSWORD in the environment", "TOKEN: missing", "SECRET_KEY=${SECRET_KEY}", "PASSWORD_RESET: enabled"):
+        assert mask_secrets(line) == line, mask_secrets(line)
+
     with tempfile.TemporaryDirectory() as t:
         d = Path(t)
         (d / "package.json").write_text('{"dependencies":{"a":"latest","b":"github:x/y","c":"^1.0.0"}}')

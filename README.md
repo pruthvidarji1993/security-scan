@@ -46,10 +46,11 @@ ask for a full rescan with `--full`), so repeat scans are fast and, for the AI r
 
 ## Which code gets scanned
 
-- **The branch with the newest commit** (by commit date and time), local or remote-tracking. The scan says which
-  one it picked. If it is not the branch you have checked out, it is read from a temporary copy: your checkout and
-  uncommitted work stay as they are (and are not part of that scan). Nothing is fetched, so run `git fetch` first
-  to include what others pushed. `--branch current` scans your checkout; `--branch <name>` scans that branch.
+- **The branch you have checked out.** `--branch latest` scans the branch with the newest commit (by commit date
+  and time), local or remote-tracking; `--branch <name>` scans that branch. A branch that is not checked out is
+  read from a temporary copy: your checkout and uncommitted work stay as they are (and are not part of that scan),
+  and there is no `node_modules` in it, so some JavaScript checks are skipped. Nothing is fetched, so run
+  `git fetch` first to include what others pushed.
 - **No git history** (a zip download, or a repo with no commits): the folder is scanned as it is.
 
 ## GDPR compliance
@@ -143,7 +144,7 @@ Add these after the command (or after the path). Any option skips the question i
 | `--focus authn,authz,data,endpoint,confidentiality,keys,gdpr` | AI review areas (or `none`) |
 | `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/GDPR, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
 | `--model sonnet` | Model for the Claude review (any name `claude` accepts) |
-| `--branch latest\|current\|<name>` | Branch to scan (default `latest`: newest commit) |
+| `--branch latest\|current\|<name>` | Branch to scan (default `current`: your checkout) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
 
@@ -205,8 +206,9 @@ Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report
 
 The scanners are free. Only the Claude review costs tokens, and it is kept small:
 
-- A file that has not changed since it was last reviewed is not sent again, on any branch or full scan; its
-  earlier findings are reused. If a shared auth or middleware file changes, everything is read again.
+- A file that has not changed since it was last reviewed is not sent again, on any branch; its earlier findings
+  are reused. If a shared auth or middleware file changes, everything is read again. A file is also read again when
+  you pick another model or effort, and the periodic full scan (`full_scan_every_days`) reads everything.
 - A round holds at most 40 files and 250 KB of code.
 - Rounds run at `medium` effort, whatever your own Claude setting is.
 - The GDPR assessment is reused only while the source code is identical (and for at most 30 days); the report
@@ -287,7 +289,7 @@ Then edit [`config.json`](config.json):
 | `review_batch_kb` | Most code per round (default 250) |
 | `review_effort` | Claude effort per round: `low`, `medium` (default), `high`; `""` = your own setting |
 | `gdpr_every_days` | Longest a GDPR assessment of unchanged code is reused (default 30). `0` = every run |
-| `branch` | `latest` (default, the branch with the newest commit), `current`, or a branch name |
+| `branch` | `current` (default, your checkout), `latest` (the branch with the newest commit), or a branch name |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
 New projects under `roots` are found automatically, and only projects with new commits are

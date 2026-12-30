@@ -140,7 +140,7 @@ def list_files(repo):
     return sorted(found)
 
 
-def target_branch(repo, want="latest"):
+def target_branch(repo, want="current"):
     """Which commit to scan: {name, sha, date, current (checked-out branch), head}. `latest` = the local or
     remote-tracking branch with the newest commit date (nothing is fetched); `current` = what is checked out;
     anything else = that branch. None = no such branch."""
@@ -196,6 +196,11 @@ def fingerprint(repo):
         if p.is_file() and p.stat().st_size < 20_000_000:  # bigger files are media/archives, not code
             out[f] = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
     return out
+
+
+def full_age_due(entry, every_days):
+    """The last full scan is older than `every_days`. A project never scanned has nothing to be old."""
+    return bool(every_days and entry and days_since(entry.get("full_at", entry.get("at"))) >= every_days)
 
 
 def full_due(repo, entry, current, every_days):
@@ -372,6 +377,11 @@ def finding_key(f):
     return "|".join(str(f.get(k)) for k in ("source", "rule", "file", "line"))
 
 
+def reviewer():
+    """Which model and effort read a file. Not part of the report; only decides whether a cached review is reused."""
+    return f"{MODEL or 'default'}/{EFFORT or 'default'}"
+
+
 def cached_part(repo, cache, sig, files, scan_findings):
     """(files that still need Claude, the earlier review of all the others as one more pass or None).
     A file is not paid for twice: same content, same checklists, same or narrower areas. A changed
@@ -380,7 +390,8 @@ def cached_part(repo, cache, sig, files, scan_findings):
     same, todo = [], []
     for f in files:
         old = seen.get(f)
-        (same if old and old[0] == file_hash(repo / f) and FOCUS <= set(old[1]) else todo).append(f)
+        (same if old and old[0] == file_hash(repo / f) and FOCUS <= set(old[1]) and old[2:] == [reviewer()]
+         else todo).append(f)
     if any(f in seen and AUTH_HINT_RX.search(f) for f in todo):
         return list(files), None
     if not same:
@@ -403,7 +414,7 @@ def update_cache(repo, cache, sig, merged, fresh, scan_findings, whole=False):
     if cache.get("sig") != sig:
         cache = {}
     fresh = set(fresh) & set(merged["reviewed"])
-    files = {**cache.get("files", {}), **{f: [file_hash(repo / f), sorted(FOCUS)] for f in fresh}}
+    files = {**cache.get("files", {}), **{f: [file_hash(repo / f), sorted(FOCUS), reviewer()] for f in fresh}}
     out = {"sig": sig, "files": files, "rules": {**cache.get("rules", {}), **merged.get("rules", {})}}
     def old(k):  # earlier rows that this run did not replace
         return [x for x in cache.get(k, []) if x.get("file") not in fresh and not (whole and not x.get("file"))]
@@ -901,7 +912,8 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None):
     t0 = time.time()
     checklist, rules, cross_ref = load_checklists(stacks), load_rules(), cross_ref_hint(files)
     sig = hashlib.sha256((checklist + rules).encode()).hexdigest()[:16]
-    cache = load_json(cache_path, {}) if cache_path else {}
+    # a full re-read starts clean, so a file left unread this time cannot keep its old result
+    cache = load_json(cache_path, {}) if cache_path and not cfg.get("fresh") else {}
     scan_findings = load_json(out / "scan.json", {}).get("findings", [])
     todo, earlier = (list(files), None) if cfg.get("fresh") else cached_part(repo, cache, sig, files, scan_findings)
     parts, left, tokens, cost, n = [earlier] if earlier else [], list(todo), 0, 0.0, 0
@@ -993,7 +1005,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None):
     old, today = cache.get("gdpr"), datetime.now()
     # the whole repo, not only this run's files: a fix or another branch must not show the old evidence
     code = "" if "gdpr" not in FOCUS else hashlib.sha256("".join(
-        f"{f}:{file_hash(repo / f)}\n" for f in review_files(repo, {})).encode()).hexdigest()[:16]
+        [reviewer() + "\n"] + [f"{f}:{file_hash(repo / f)}\n" for f in review_files(repo, {})]).encode()).hexdigest()[:16]
     if "gdpr" in FOCUS and old and old.get("code") == code and not cfg.get("fresh") and days_since(old.get("assessed")) < cfg.get("gdpr_every_days", 30):
         merged["gdpr"] = old
         (out / "review.json").write_text(json.dumps(merged, indent=1))
@@ -1086,9 +1098,8 @@ def main():
     cfg = {"roots": [], "projects": [], "exclude": [], "max_repos_per_run": 10,
            "review_timeout_sec": 1500, "ai_review": True, "review_batch_files": 40, "review_max_passes": 0,
            "review_parallel": "auto", "review_parallel_max": 8, "review_retry_backoff_sec": 20,
-           "review_second_check": True, "full_scan_every_days": 30, "branch": "latest",
+           "review_second_check": True, "full_scan_every_days": 30, "branch": "current",
            "review_batch_kb": 250, "review_effort": "medium", "gdpr_every_days": 30, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
-    cfg["fresh"] = "--full" in sys.argv
     global EFFORT
     EFFORT = cfg["review_effort"]
     if "--no-ai" in sys.argv:
@@ -1175,7 +1186,7 @@ def main():
         if target:
             say(f"{repo.name}: scanning branch {target['name']} (last commit {target['date']})"
                 + ("" if target["sha"] == target["head"] else
-                   f"; you have {target['current']} checked out, which is not changed. --branch current scans it instead"))
+                   f"; you have {target['current']} checked out, which is not changed. Leave out --branch to scan it"))
         else:
             say(f"{repo.name}: no git history; scanning the folder as it is")
         if mode == "diff":
@@ -1183,8 +1194,11 @@ def main():
             say(f"{repo.name}: incremental scan of {since} (last scan); --full rescans everything")
         try:
             entry = state.get(str(repo), {})
+            # --full, or the periodic full scan is due: ignore the review cache and read every file again
+            age_due = full_age_due(entry, cfg["full_scan_every_days"])
+            run_cfg = {**cfg, "fresh": "--full" in sys.argv or (mode == "full" and age_due)}
             with checkout(repo, target) as src:
-                res = scan_repo(src, mode, base, day_dir, cfg, entry.get("pending", []),
+                res = scan_repo(src, mode, base, day_dir, run_cfg, entry.get("pending", []),
                                 history_file(repo, target, entry), target["name"] if target else "",
                                 HERE / "history" / f"{hashlib.sha256(str(repo).encode()).hexdigest()[:16]}.cache.json")
         except Exception as e:  # one bad repo must not stop the run
@@ -1232,7 +1246,7 @@ def main():
                     for l in findings.read_text().splitlines() if not l.startswith("report:")]
             print(f"\n=== {p.parent.name} ===\n" + "\n".join(body).strip())
         print(f"\nreport: {p}")
-        if opener and "--no-open" not in sys.argv and p.exists():
+        if opener and shutil.which(opener) and "--no-open" not in sys.argv and p.exists():
             subprocess.run([opener, str(p)], capture_output=True)
     if html_reports:
         if TOKENS:
@@ -1279,7 +1293,8 @@ def selftest():
             g("commit", "-q", "-m", branch, date=f"{date}T00:00:00")
         g("checkout", "-q", "main")
         (br / "wip.js").write_text("uncommitted")
-        got = target_branch(br)
+        assert target_branch(br)["name"] == "main"  # default: what is checked out
+        got = target_branch(br, "latest")
         assert (got["name"], got["current"]) == ("fresh", "main"), got
         with checkout(br, got) as src:
             assert src != br and src.name == "br" and (src / "fresh.js").read_text() == "fresh"
@@ -1491,6 +1506,20 @@ def selftest():
             (repo / "auth.js").write_text("changed")
             assert review("r4") == (("ok", []), 3, 1)
             assert review("r5", fresh=True) == (("ok", []), 3, 1)  # --full
+            global MODEL, EFFORT
+            before_model = MODEL, EFFORT
+            MODEL = "opus"
+            assert review("m1") == (("ok", []), 3, 1), "another model reads the files again"
+            assert review("m2") == (("ok", []), 0, 0)
+            EFFORT = "high"
+            assert review("m3") == (("ok", []), 3, 1), "so does another effort"
+            MODEL, EFFORT = before_model
+            review("m4")
+            claude_pass = lambda *a: (0, 0, "rc=1", "")
+            review("m5", fresh=True)  # a full re-read that fails leaves no old result to fall back on
+            claude_pass = stub_ok
+            assert full_age_due({"full_at": "2020-01-01T00:00:00"}, 30) and not full_age_due({}, 30)
+            assert not full_age_due({"full_at": "2020-01-01T00:00:00"}, 0)
             checked = []
             def stub_serious(repo_, out, timeout, prompt):
                 if "second reviewer" in prompt:
