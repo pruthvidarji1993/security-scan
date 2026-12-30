@@ -146,6 +146,13 @@ with it.
   calling its absence more than `low`.
 - Do not manufacture findings. "Nothing found in this area" is a valid result.
 
+**Language of everything you write into the report:**
+
+- Short sentences and common words. One idea in each sentence.
+- Explain a technical term the first time, for example: "IDOR (opening another user's record by changing its ID)".
+- Say what can happen to users, data or money before saying how.
+- No filler, no marketing words, and no claim you did not check.
+
 ## 4. Write `<out>/review.json`
 
 ```json

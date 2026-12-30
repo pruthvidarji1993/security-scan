@@ -1628,6 +1628,7 @@ def cmd_report(a):
     import report_html
     import history
     fixed, scan_number = [], 1
+    scan["meta"]["created"] = scan["meta"]["date"]
     if a.history:
         hist = history.load(a.history)
         today = scan["meta"]["date"][:10]
@@ -1638,14 +1639,29 @@ def cmd_report(a):
         relocate(scan["meta"]["root"], combined)
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
-        history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
+        # histories written before dates were kept: the oldest finding says when the first scan was
+        seen = [r["first_seen"] for r in hist.get("findings", {}).values() if r.get("first_seen")]
+        scan["meta"]["created"] = hist.get("created") or min(seen, default=today)
+        history.save(a.history, {**history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today),
+                                 "created": scan["meta"]["created"]})
     report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
     # scanners and the review quote code in any text field; history (saved above) keeps the original for matching
     findings = redact([mask_all({k: v for k, v in f.items() if k != "evidence"}) | {k: f[k] for k in ("evidence",) if k in f}
                        for f in merged], secrets)
     fixed = redact(mask_all(fixed), secrets)
     review = mask_all(review)
-    (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
+    page = render(scan, review, findings, fixed, scan_number)
+    import verify_report
+    leaked, problems = verify_report.check(page, findings, scan["meta"]["root"], secrets, _TOKEN_FORMATS, mask_secrets)
+    if leaked:  # never hand out a report that shows a secret, and do not leave an older one in its place
+        (d / "report.html").unlink(missing_ok=True)
+        sys.exit("report NOT saved: it still shows something that looks like a secret. Please report this as a bug.")
+    if problems:
+        note = "<div class='warn'><strong>Draft: the automatic check failed.</strong> " + html.escape("; ".join(problems)) + ".</div>"
+        page = page.replace('<main id="main">', '<main id="main">' + note, 1)
+        for p in problems:
+            print(f"WARNING: report check: {p}")
+    (d / "report.html").write_text(page, encoding="utf-8")
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
@@ -1971,6 +1987,19 @@ def cmd_selftest(_):
     f3 = {**finding("ai", "x", "high", "T", "a.js", 1, owasp="A03", cwe="CWE-89"), "status": "confirmed", "llm": "LLM01"}
     page3 = render({**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}, {"summary": {}}, [f3])
     assert "A05 Injection" in page3 and "API Security Top 10" in page3 and "LLM01 Prompt Injection" in page3 and "2021" not in page3
+    import verify_report
+    f4 = {**finding("ai", "x", "low", "T", "a.js", 1), "status": "confirmed", "did": "SEC-01", "evidence": [{"loc": "a.js:1", "code": "x = 1"}]}
+    good = "<a href='#f-SEC-01'>s</a><details id='f-SEC-01'></details>This report records <strong>1 findings"
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "a.js").write_text("x = 1\n")
+        run4 = lambda page, f=f4, secrets=(): verify_report.check(page, [f], t, secrets, _TOKEN_FORMATS, mask_secrets)
+        assert run4(good) == (False, [])
+        assert run4(good + "pa55-word-9", secrets=["pa55-word-9"])[0] and run4(good + " password ", secrets=["password"])[0] is False
+        assert "lead nowhere" in run4(good + "<a href='#gone'>g</a>")[1][0]
+        assert "counts" in run4(good.replace("1 findings", "2 findings"))[1][0]
+        assert "no longer match" in run4(good, {**f4, "evidence": [{"loc": "a.js:1", "code": "y = 2"}]})[1][0]
+    kept = render({**scan, "tools": [], "findings": []}, {"summary": {}}, [], None, 3)
+    assert "<dt>Version</dt><dd>3</dd>" in kept and "<dt>Created</dt>" in kept and "Poppins" not in kept and "Risk context" not in kept
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"

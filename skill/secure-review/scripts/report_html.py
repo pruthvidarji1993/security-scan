@@ -49,7 +49,7 @@ CSS = """
 --sev-critical:#8f1d14;--sev-high:#c8402a;--sev-medium:#ec7a5c;--sev-low:#f6b4a2;--sev-informational:#9e9e9e;
 --ink-critical:#FFFFFF;--ink-high:#FFFFFF;--ink-medium:#141414;--ink-low:#141414;--ink-informational:#141414;
 --chart-track:#EEF2F6;--code-bg:#F5F7FA;--ok:#1a7f37;
---font-display:'Poppins',system-ui,-apple-system,'Segoe UI',sans-serif;--font-body:'Nunito',system-ui,-apple-system,'Segoe UI',sans-serif;
+--font-display:system-ui,-apple-system,'Segoe UI',sans-serif;--font-body:system-ui,-apple-system,'Segoe UI',sans-serif;
 --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--r-sm:6px;--r-md:8px;--r-lg:12px;--r-xl:24px;--r-pill:999px;
 --shadow-md:0 4px 12px rgba(0,0,0,.12);color-scheme:light}
 @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121212;--bg-alt:#1b1b1b;--fg:#F5F5F5;--fg-muted:#a8a8a8;--border:#2e2e2e;--accent:#4aa8ff;--accent-fg:#0b0b0b;--sidebar-bg:#0b0b0b;--sidebar-border:#232323;
@@ -380,7 +380,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                          f"<rect class='track' x='160' y='{y}' width='336' height='12' rx='4'/>"
                          f"<rect class='{c or cls}' x='160' y='{y}' width='{336 * v / mx:.1f}' height='12' rx='4'/>"
                          f"<text class='val' x='{width}' y='{y + 10}' text-anchor='end'>{v}</text></g>")
-        return (f"<svg class='chart' viewBox='0 0 {width} {h}' width='100%' preserveAspectRatio='xMinYMin meet' role='img' "
+        return (f"<svg class='chart' viewBox='0 0 {width} {h}' width='100%' style='max-width:{width}px' preserveAspectRatio='xMinYMin meet' role='img' "
                 f"aria-label='{e(label)}'>{''.join(parts)}</svg>")
 
     sev_chart = bars([(SEV_LABEL[k], sev_n(security, k), f"sev-{SEV_CLASS[k]}") for k in sr.SEVERITIES], label="Findings by severity")
@@ -450,11 +450,11 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     ctx_html = ("<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Data or feature</th><th scope='col'>Why it is sensitive</th>"
                 "<th scope='col'>Main findings</th></tr></thead><tbody>" + "".join(
                     f"<tr><td>{e(r.get('name'))}</td><td>{e(r.get('why'))}</td><td>{', '.join(link_by(r.get('ids') or [], did, e))}</td></tr>"
-                    for r in ctx_rows) + "</tbody></table></div>") if ctx_rows else \
-        "<p class='empty'>The review did not describe which data this project handles. Add it by hand if the client needs it.</p>"
+                    for r in ctx_rows) + "</tbody></table></div>") if ctx_rows else ""
     extra = "".join(f"<li><strong>{e(r.get('name'))}:</strong> {e(r.get('text'))}</li>" for r in review.get("legal") or []
                     if isinstance(r, dict))
-    sections.append(("context", "Risk context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
+    if ctx_html or extra:  # nothing to say: the section is left out
+        sections.append(("context", "Risk context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
 {ctx_html}{f'<h3>Legal points to check</h3><p>This is not legal advice.</p><ul>{extra}</ul>' if extra else ''}"""))
 
     sections.append(("compliance", "Compliance", compliance_section(review, did, e)))
@@ -522,11 +522,19 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         mobile_html = (f"<h3>OWASP Mobile Top 10 (2024) coverage</h3><p>Mobile app detected. Includes rooted-device and jailbreak detection (M7).</p>"
                        f"<div class='table-wrap'><table class='data-table'><thead><tr><th>ID</th><th>Category</th><th>Findings</th></tr></thead><tbody>{mrows}</tbody></table></div>"
                        f"<p class='kpi-note'>{sum(sr.mobile_category(f) is None for f in msec)} mobile finding(s) not mapped to a category. A row with - was checked and nothing was found; it is not proof the area is secure.</p>")
+    support = next((t.get("support") for t in scan["tools"] if t["tool"] == "version-support"), None) or []
+    words = {"supported": "Supported until {date}", "ending": "Support ends {date}", "ended": "Support ended {date}",
+             "unknown": "Not known from the declared version"}
+    support_html = ("<h3>Framework versions</h3><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Framework</th>"
+                    "<th scope='col'>Declared version</th><th scope='col'>File</th><th scope='col'>Support</th></tr></thead><tbody>" + "".join(
+                        f"<tr><td>{e(r['framework'])}</td><td>{e(r['version'])}</td><td><code>{e(r['file'])}</code></td>"
+                        f"<td class='{'st-failed' if r['status'] == 'ended' else ''}'>{e(words[r['status']].format(date=r['date']))}</td></tr>"
+                        for r in support) + "</tbody></table></div>") if support else ""
     sections.append(("inventory", "Project snapshot", f"""<div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Part</th><th scope="col">Detail</th></tr></thead><tbody>
 <tr><td>Project</td><td>{e(meta['project'])}</td></tr>{business_rows(profile_of(review), e)}<tr><td>Technology</td><td>{e(', '.join(meta['stacks']) or 'not detected')}</td></tr>
 <tr><td>Sub-projects</td><td>{e(', '.join(f"{p.get('path')} ({', '.join(p.get('stacks') or [])})" for p in meta.get('projects', [])) or '.')}</td></tr>
 <tr><td>AI review coverage</td><td>{len(review.get('reviewed') or [])} source files read in full</td></tr></tbody></table></div>
-{route_html}{mobile_html}"""))
+{support_html}{route_html}{mobile_html}"""))
 
     # Detailed findings
     def card(g):
@@ -537,10 +545,10 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         score_lbl = "Quick Win" if quick(f) else (f"Effort {eff}" if eff else "")
         text = " ".join(str(x) for x in (f["did"], f["title"], category_of(f), loc(f), f.get("detail", ""), f.get("id", ""), f.get("source", ""))).lower()
         rows = [("Location", f"<code>{e(loc(f))}</code>" + (f" and {len(g) - 1} more place(s)" if many else "")),
-                ("Repository", e(meta["project"])), ("Category", e(category_of(f))), ("Who can use it", e(f.get("who") or "Not assessed")),
-                ("Confidence", e(conf)), ("Risk type", e(", ".join(f["risk_type"]) if isinstance(f.get("risk_type"), list) else f.get("risk_type") or "Not assessed")),
-                ("Effort to fix", (e(EFFORT.get(eff, "Not estimated")) + (" · <strong>Quick Win</strong>" if quick(f) else ""))),
-                ("OWASP Top 10:2025", e(f"{w} {standards.WEB_2025[w]}") if (w := standards.web(f)) else "Not mapped")]
+                ("Repository", e(meta["project"])), ("Category", e(category_of(f))), ("Who can use it", e(f.get("who") or "")),
+                ("Confidence", e(conf)), ("Risk type", e(", ".join(f["risk_type"]) if isinstance(f.get("risk_type"), list) else f.get("risk_type") or "")),
+                ("Effort to fix", (e(EFFORT.get(eff, "")) + (" · <strong>Quick Win</strong>" if quick(f) else ""))),
+                ("OWASP Top 10:2025", e(f"{w} {standards.WEB_2025[w]}") if (w := standards.web(f)) else "")]
         for label, key, names in (("OWASP API Top 10:2023", standards.api(f), standards.API_2023),
                                   ("OWASP LLM Top 10:2026", standards.llm(f), standards.LLM_2026)):
             if key:
@@ -580,7 +588,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 f"<span class='ftitle'>{e(f['title'])}{f' ({len(g)})' if many else ''}</span><span class='score' title='Effort to fix'>{e(score_lbl)}</span>"
                 f"<span class='floc'>{e(loc(f))}</span></summary><div class='finding-body'>"
                 + "".join(f"<span id='f-{e(x['did'])}'></span>" for x in g[1:]) + "<dl>"
-                + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + f"</dl>{body}</div></details>")
+                + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows if v) + f"</dl>{body}</div></details>")
 
     def options(attr, label, values):
         return (f"<label><span class='sr'>{label}</span><select data-filter='{attr}' aria-label='{label}'><option value=''>All {label.lower()}</option>"
@@ -707,7 +715,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                    for n, (i, t, h) in enumerate(sections, 1))
     cover = f"""<section id="cover" class="doc-section"><h2 class="sr">Cover</h2><div class="cover"><div class="eyebrow">Zignuts Technolab · Confidential</div>
 <h1>Security Audit &amp; Code Review</h1><p>Prepared for {e(meta['project'])}</p><p><b>Prepared by: Zignuts Security Intelligence</b></p>
-<dl><dt>Audit ID</dt><dd>{e(cover_id)}</dd><dt>Date</dt><dd>{e(sr._fmt_date(meta['date']))}</dd><dt>Scope</dt><dd>{e(meta['project'])}</dd>
+<dl><dt>Audit ID</dt><dd>{e(cover_id)}</dd><dt>Created</dt><dd>{e(sr._fmt_date(meta.get('created') or meta['date']))}</dd>
+<dt>Updated</dt><dd>{e(sr._fmt_date(meta['date']))}</dd><dt>Version</dt><dd>{scan_number}</dd><dt>Scope</dt><dd>{e(meta['project'])}</dd>
 <dt>Branch</dt><dd>{e((meta.get('branch') or 'not a git repository') + (f" ({meta['commit']})" if meta.get('commit') else ''))}</dd>
 <dt>Method</dt><dd>Read-only static review. No live system was tested.</dd></dl>
 <p class="confidential">This report shows how the product can be attacked. Share it only with people who need it to fix the problems.</p></div></section>"""
