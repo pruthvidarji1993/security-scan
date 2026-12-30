@@ -664,8 +664,16 @@ EXTRA_ROUNDS = 3  # business profile, compliance and the second check, roughly o
 HIGH_COST = 5.0  # a first review that may cost more than this (dollars) needs a typed "yes"
 
 
+def never_scanned(path, argv):
+    """True when a scan of this path would really read it in full: no saved state yet, or --full. A repeat scan
+    of a known repo reads mostly unchanged files, so pricing it as a first scan would be misleading and would
+    block a cheap incremental run on a "no" to a question about a cost it was never going to pay."""
+    return "--full" in argv or str(path) not in load_json(STATE, {})
+
+
 def cost_estimate(paths, max_files=40, max_kb=250):
-    """(files, rounds) of a first AI review: the rounds make_batches() will really make, plus the extra passes."""
+    """(files, rounds) of a first AI review of these paths: the rounds make_batches() will really make, plus
+    the extra passes. Only meant for paths that are actually read in full (see never_scanned)."""
     n = rounds = 0
     for p in paths:
         if p.is_dir():
@@ -675,17 +683,22 @@ def cost_estimate(paths, max_files=40, max_kb=250):
     return n, (rounds + EXTRA_ROUNDS if rounds else 0)
 
 
-def cost_hint(paths, max_files=40, max_kb=250):
-    n, rounds = cost_estimate(paths, max_files, max_kb)
+def cost_hint(paths, argv, max_files=40, max_kb=250):
+    first = [p for p in paths if never_scanned(p, argv)]
+    n, rounds = cost_estimate(first, max_files, max_kb)
+    repeat = len(paths) - len(first)
     if not n:
-        return ""
+        return f"  {repeat} project(s) already scanned before; the review reads only what changed." if repeat else ""
+    note = f" {repeat} other project(s) already scanned before and will read only what changed." if repeat else ""
     return (f"  First AI review here: {n} files in {rounds} round(s) (with the profile, compliance and second check), "
-            f"roughly ${ROUND_COST[0] * rounds:.2f}-{ROUND_COST[1] * rounds:.2f}. Repeat scans read only what changed.")
+            f"roughly ${ROUND_COST[0] * rounds:.2f}-{ROUND_COST[1] * rounds:.2f}.{note} Repeat scans read only what changed.")
 
 
-def confirm_cost(paths, max_files=40, max_kb=250):
-    """True unless the estimate is high and the person does not type "yes"."""
-    n, rounds = cost_estimate(paths, max_files, max_kb)
+def confirm_cost(paths, argv, max_files=40, max_kb=250):
+    """True unless a path that would really be read in full prices out high and the person does not type "yes".
+    A path already scanned before is never priced as a first scan or asked about here."""
+    first = [p for p in paths if never_scanned(p, argv)]
+    n, rounds = cost_estimate(first, max_files, max_kb)
     tty = tty_in()
     if not tty or ROUND_COST[1] * rounds <= HIGH_COST:
         return True
@@ -1342,8 +1355,8 @@ def main():
     asking = tty_in() and not {"--no-ai", "--types", "--focus"} & set(sys.argv)
     targets = [Path(a).expanduser().resolve() for a in paths]
     sizes = (cfg["review_batch_files"], cfg["review_batch_kb"])
-    mode = choose_mode(sys.argv, cost_hint(targets, *sizes) if asking else "")
-    if mode in (2, 3) and not confirm_cost(targets, *sizes):
+    mode = choose_mode(sys.argv, cost_hint(targets, sys.argv, *sizes) if asking else "")
+    if mode in (2, 3) and not confirm_cost(targets, sys.argv, *sizes):
         mode = 1
     ASK = mode is not None
     if mode == 1:
@@ -1968,7 +1981,17 @@ def selftest():
         n, rounds = cost_estimate([t])
         real = len(make_batches(t, review_files(t, {}), 40, 250))
         assert n == 120 and rounds == real + EXTRA_ROUNDS and real > 3, (n, rounds, real)  # the old 40-a-round count said 3
-        assert f"{real + EXTRA_ROUNDS} round" in cost_hint([t]) and "$" in cost_hint([t])
+        assert f"{real + EXTRA_ROUNDS} round" in cost_hint([t], []) and "$" in cost_hint([t], [])
+        state = load_json(STATE, {})
+        STATE.write_text(json.dumps({**state, str(t): {"sha": "x"}}, indent=1))
+        try:
+            assert cost_hint([t], []) == "  1 project(s) already scanned before; the review reads only what changed."
+            assert confirm_cost([t], []) is True  # never asks about a repo it already has a scan of
+            assert "already scanned before" not in cost_hint([t], ["--full"])  # --full prices it as a first scan again
+            n2, rounds2 = cost_estimate([t])
+            assert n2 == n and rounds2 == rounds
+        finally:
+            STATE.write_text(json.dumps(state, indent=1))
     held = {"findings": {"a": {"severity": "high", "status": "suspicion"}, "b": {"severity": "high", "status": "confirmed"}}}
     with tempfile.TemporaryDirectory() as t:
         (Path(t) / "h.json").write_text(json.dumps(held))
