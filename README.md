@@ -44,6 +44,22 @@ default when you answer the questions, skippable with `--no-ai`. Both feed one m
 HTML report. Every run after the first only looks at what changed since the last scan (unless you
 ask for a full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
 
+## Which code gets scanned
+
+- **The branch with the newest commit** (by commit date and time), local or remote-tracking. The scan says which
+  one it picked. If it is not the branch you have checked out, it is read from a temporary copy: your checkout and
+  uncommitted work stay as they are (and are not part of that scan). Nothing is fetched, so run `git fetch` first
+  to include what others pushed. `--branch current` scans your checkout; `--branch <name>` scans that branch.
+- **No git history** (a zip download, or a repo with no commits): the folder is scanned as it is.
+
+## GDPR compliance
+
+The **GDPR** review area (part of every AI review, Quick and In-Depth, in the same scan command) works out from the code what the business is
+and which regions it serves, whether GDPR applies, and checks consent, cookies, privacy notice, access and export,
+erasure, correction, retention, minimisation, sensitive data, children, security, logging, third parties and breach
+detection. The report shows each as PASS, gap, or cannot tell from code, with evidence. It is not legal advice or
+a certification.
+
 ## What gets scanned
 
 It picks the right checks for your project by itself. You do not choose a platform.
@@ -101,10 +117,10 @@ with **All** and **Skip (none)**; `n` also means none.
    container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
    Secret scanning (gitleaks). Enter = all three.
 3. **AI review depth** (asked for 2 and 3, before the areas question): 1) **Quick** - fast check: authorization,
-   data security and key management only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
-   all six areas, today's default; 3) **Custom** - choose areas and model yourself. Enter = In-Depth.
+   data security, key management and GDPR only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
+   all seven areas, today's default; 3) **Custom** - choose areas and model yourself. Enter = In-Depth.
 4. **AI code review by area** (uses tokens; only asked if you picked Custom above): Authentication, Authorization,
-   Data security, Endpoint, Confidentiality, Key management. Enter = all six.
+   Data security, Endpoint, Confidentiality, Key management, GDPR. Enter = all seven.
 5. **Model** (only if an area is selected; skipped for Quick, which always uses sonnet): machine default, sonnet or opus.
 
 If you pass `--no-ai`, `--types`, `--focus`, `--model` or `--speed`, the question(s) they answer are not
@@ -113,7 +129,7 @@ asked, and question 1 (run mode) is skipped too once `--no-ai`, `--types` or `--
 Login, permission and data-leak problems are found only by the Claude review, not by the scanners.
 Fewer areas means a shorter, cheaper review, but problems outside those areas are not looked for.
 
-Scheduled and piped runs (cron, CI) never ask: with no options they run all scanners, all six areas and
+Scheduled and piped runs (cron, CI) never ask: with no options they run all scanners, all seven areas and
 your `claude` CLI's default model, which is the paid path. See [CI (Jenkins, GitHub Actions)](#ci-jenkins-github-actions).
 
 ## Options
@@ -124,9 +140,10 @@ Add these after the command (or after the path). Any option skips the question i
 |---|---|
 | `--full` | Check the whole project, not just what changed |
 | `--types sast,sca,secrets` | Scanners to run (or `none`). Add `ai` to also review every area |
-| `--focus authn,authz,data,endpoint,confidentiality,keys` | AI review areas (or `none`) |
-| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
+| `--focus authn,authz,data,endpoint,confidentiality,keys,gdpr` | AI review areas (or `none`) |
+| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/GDPR, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
 | `--model sonnet` | Model for the Claude review (any name `claude` accepts) |
+| `--branch latest\|current\|<name>` | Branch to scan (default `latest`: newest commit) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
 
@@ -180,7 +197,15 @@ Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report
 
 ## Time and cost
 
-The scanners are free. Only the Claude review costs tokens.
+The scanners are free. Only the Claude review costs tokens, and it is kept small:
+
+- A file that has not changed since it was last reviewed is not sent again, on any branch or full scan; its
+  earlier findings are reused. If a shared auth or middleware file changes, everything is read again.
+- A round holds at most 40 files and 250 KB of code.
+- Rounds run at `medium` effort, whatever your own Claude setting is.
+- The GDPR assessment is reused only while the source code is identical (and for at most 30 days); the report
+  shows the date it was made.
+- `--full` ignores all of this and reads everything again.
 
 - Claude reads your code in rounds of 40 files, run continuously in parallel (how many at once
   scales with project size - see `review_parallel` below) rather than waiting for a fixed batch to
@@ -213,7 +238,6 @@ checks need `node_modules`, so install dependencies first for the full picture.
 |---|---|
 | The `curl` command prints an error | Use git instead (also better on a shared office network, where GitHub limits requests): see below |
 | "nothing was scanned: unchanged" | Nothing changed since the last scan. Add `--full` to scan again |
-| "git repo has no commits yet" | Make a first commit, or delete the empty `.git` folder to scan it as a plain folder |
 | No questions appear | You passed the matching option, or there is no terminal (cron, CI). Run it from a normal terminal |
 | `--model haiku` fails | Use sonnet or opus |
 | "a scan is already running" | Wait for the other scan to finish, or stop it with `pkill -f security-scan/scan.py` |
@@ -251,10 +275,14 @@ Then edit [`config.json`](config.json):
 | `review_parallel` | Rounds run at the same time. Default `"auto"`: scales with how many files are being reviewed (2 under 200 files, 3 under 1,000, 6 under 5,000, else 8), capped by `review_parallel_max`. Set a number to pin it (`1` if you hit Claude usage limits) |
 | `review_parallel_max` | Upper bound for `"auto"` (default 8). Raising it finishes a large repo sooner but spends the same total tokens faster, and risks per-minute rate limits |
 | `review_retry_backoff_sec` | Pause before retrying a round that wrote nothing back, e.g. during a usage-limit throttle (default 20). `0` = retry immediately |
+| `review_batch_kb` | Most code per round (default 250) |
+| `review_effort` | Claude effort per round: `low`, `medium` (default), `high`; `""` = your own setting |
+| `gdpr_every_days` | Longest a GDPR assessment of unchanged code is reused (default 30). `0` = every run |
+| `branch` | `latest` (default, the branch with the newest commit), `current`, or a branch name |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
 New projects under `roots` are found automatically, and only projects with new commits are
-scanned. `python3 scan.py` runs once now. Scheduled runs use all scanners and all six AI areas
+scanned. `python3 scan.py` runs once now. Scheduled runs use all scanners and all seven AI areas
 (they never ask questions).
 
 ## Use it inside Claude Code

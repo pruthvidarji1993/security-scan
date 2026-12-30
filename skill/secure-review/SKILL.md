@@ -102,6 +102,9 @@ stack-specific checks were not available.
   it, and severity. Read entry points first (routes, API handlers, middleware,
   auth, config) - do not read the whole repo.
 
+**GDPR.** After the code review, follow `references/gdpr.md` over the whole repo (region and business from the
+code, then every check) and put its JSON under `"gdpr"` in `review.json`.
+
 ## 3. Verify - every finding, before it is reported
 
 A review that cries wolf gets ignored, and then the real finding gets ignored
