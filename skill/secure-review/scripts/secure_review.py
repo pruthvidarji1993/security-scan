@@ -50,7 +50,6 @@ SEVERITIES = ["critical", "high", "medium", "low", "info"]
 WSV_QUALITY = {"outdated", "hydration", "bundle", "rsc-boundary"}
 WSV_OWASP = {"npm-audit": "A06", "deprecated": "A06", "outdated": "A06", "secrets": "A07",
              "code-security": "A03", "nextjs": "A05", "source-maps": "A05", "supply-chain": "A08"}
-AI_ONLY = {"A01", "A04", "A07", "A08", "A10"}  # categories scanners barely cover; only the AI review reads the logic
 OWASP = {"A01": "Broken Access Control", "A02": "Cryptographic Failures", "A03": "Injection",
          "A04": "Insecure Design", "A05": "Security Misconfiguration",
          "A06": "Vulnerable and Outdated Components", "A07": "Identification and Authentication Failures",
@@ -63,7 +62,6 @@ MOBILE = {"M1": "Improper Credential Usage", "M2": "Inadequate Supply Chain Secu
           "M5": "Insecure Communication", "M6": "Inadequate Privacy Controls",
           "M7": "Insufficient Binary Protections (root / jailbreak detection, obfuscation, tamper checks)",
           "M8": "Security Misconfiguration", "M9": "Insecure Data Storage", "M10": "Insufficient Cryptography"}
-MOBILE_AI_ONLY = {"M1", "M3", "M4", "M6"}  # scanners barely cover these; only the AI review reads the logic
 CWE_MOBILE = {259: "M1", 321: "M1", 798: "M1", 287: "M3", 306: "M3", 862: "M3", 863: "M3", 20: "M4", 78: "M4",
               79: "M4", 89: "M4", 749: "M4", 295: "M5", 319: "M5", 359: "M6", 693: "M7", 919: "M7",
               16: "M8", 209: "M8", 489: "M8", 926: "M8", 200: "M9", 312: "M9", 530: "M9", 532: "M9", 922: "M9",
@@ -390,8 +388,9 @@ SKIP_IMPACT = {
 }
 
 
-def tool(name, project, status, note="", count=0):
-    return {"tool": name, "project": project, "status": status, "note": note, "count": count}
+def tool(name, project, status, note="", count=0, **extra):
+    """extra: `na=True` when there was nothing for the tool to check, `skipped_rules` for the parts it left out."""
+    return {"tool": name, "project": project, "status": status, "note": note, "count": count, **extra}
 
 
 # ---- normalisers (one per scanner) ----------------------------------------
@@ -564,7 +563,7 @@ def scan_wsv(root, proj, stacks, mode, tools, raw):
         return []
     found = norm_wsv(json.loads(out.read_text()), proj)
     tools.append(tool("web-secure-verification", proj, "ran", f"skipped scanners: {', '.join(sorted(skip)) or 'none'}",
-                      len(found)))
+                      len(found), skipped_rules=sorted(skip)))
     return found
 
 
@@ -574,7 +573,7 @@ def scan_bandit(root, proj, changed, tools):
         prefix = "" if proj == "." else proj + "/"
         targets = [root / f for f in changed if f.endswith(".py") and f.startswith(prefix)]
         if not targets:
-            tools.append(tool("bandit", proj, "skipped", "no changed Python files"))
+            tools.append(tool("bandit", proj, "skipped", "no changed Python files", na=True))
             return []
     # .claude/ holds this skill's own script once it is copied into the project.
     code, out, err = run([venv_bin("bandit"), "-f", "json", "-q", "-r", *targets, "-x",
@@ -695,7 +694,7 @@ def scan_osv(root, tools, recursive=True, lockfiles=()):
                           "no lockfile found (composer.lock / Podfile.lock / pubspec.lock / pom.xml / gradle.lockfile) - generate one and re-run" if no_lock else tail(err)))
         return []
     what = (["Composer, CocoaPods, pub, Maven, Gradle lockfiles"] if recursive else []) + [f"{lf} (node_modules missing)" for lf in lockfiles]
-    tools.append(tool("osv-scanner", ".", "ran", "; ".join(what), len(found)))
+    tools.append(tool("osv-scanner", ".", "ran", "; ".join(what), len(found), lockfiles=list(lockfiles)))
     return found
 
 
@@ -942,7 +941,7 @@ def scan_iac(root, changed, tools):
         seen["dockerfile"] += 1
         scan_dockerfile_rules(text, rel, found)
     if not any(seen.values()):
-        tools.append(tool(name, ".", "skipped", "no Dockerfile, docker-compose or Terraform file found"))
+        tools.append(tool(name, ".", "skipped", "no Dockerfile, docker-compose or Terraform file found", na=True))
         return []
     tools.append(tool(name, ".", "ran",
                       f"{seen['dockerfile']} Dockerfile(s), {seen['compose']} docker-compose file(s), {seen['terraform']} Terraform file(s)",
@@ -960,7 +959,7 @@ def scan_semgrep(root, stacks, changed, tools):
     if changed is not None:
         targets = sorted(changed)
         if not targets:
-            tools.append(tool("semgrep", ".", "skipped", "no changed files"))
+            tools.append(tool("semgrep", ".", "skipped", "no changed files", na=True))
             return []
     cmd = [venv_bin("semgrep"), "scan", "--json", "--quiet", "--metrics=off", "--timeout", "20",
            "--exclude", ".claude", "--exclude", ".secure-review"]
@@ -1030,7 +1029,7 @@ def cmd_scan(a):
     out = Path(a.out).resolve() if a.out else root / ".secure-review" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    is_git = run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root)[0] == 0
+    is_git = run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=root)[0] == 0  # no commits = plain folder
     if is_git:
         exclude_output(root)
     mode, base, changed, notes = a.mode, a.base, None, []
@@ -1132,7 +1131,7 @@ def cmd_scan(a):
     found.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["file"] or "", f["line"] or 0))
     for n, f in enumerate(found, 1):
         f["id"] = f"F{n:03d}"
-    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root)[1].strip() if is_git else ""
+    branch = a.branch_name or (run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root)[1].strip() if is_git else "")
     commit = run(["git", "rev-parse", "--short", "HEAD"], cwd=root)[1].strip() if is_git else ""
     meta = {"project": root.name, "root": str(root), "branch": branch, "commit": commit, "date": datetime.datetime.now().isoformat(timespec="minutes"),
             "mode": mode, "base": base,
@@ -1165,6 +1164,9 @@ def merge(scan, review):
     findings = []
     added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x}
              for n, x in enumerate(review.get("added", []), 1)]
+    for f in added:  # the model may write the line as "12" or "12-20"
+        n = re.match(r"\s*(\d+)", str(f.get("line") or ""))
+        f["line"] = int(n[1]) if n else None
     for f in scan["findings"] + added:
         v = verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}") or {}
         f = {**f, "status": v.get("status", f.get("status", "unverified")), "note": v.get("note", f.get("note", ""))}
@@ -1179,15 +1181,92 @@ def merge(scan, review):
 SERVER_STACKS = {"node-api", "next", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
 
 
+# AI review areas (scan.py --focus), with the names the report shows.
+FOCUS_AREAS = {"authn": "Authentication", "authz": "Authorization", "data": "Data security", "endpoint": "Endpoints",
+               "confidentiality": "Confidentiality", "keys": "Key management"}
+_ALL = set(FOCUS_AREAS)
+# Category -> (AI areas that must all be reviewed, scanners that check it on their own). An empty first set means
+# the AI review does not check it (known CVEs); an empty second set means scanners cannot.
+COVERAGE = {
+    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep"}), "A03": ({"data"}, {"semgrep"}),
+    "A04": (_ALL, set()), "A05": ({"keys"}, {"semgrep", "iac-checks"}),
+    "A06": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A07": ({"authn"}, set()),
+    "A08": (_ALL, set()), "A09": ({"confidentiality"}, set()), "A10": ({"endpoint"}, set()),
+    "M1": ({"authn", "keys"}, set()), "M2": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}),
+    "M3": ({"authn", "authz"}, set()), "M4": ({"data"}, set()),
+    "M5": ({"endpoint", "data"}, {"flutter-checks", "native-config-checks"}), "M6": ({"confidentiality"}, set()),
+    "M7": (set(), {"mobile-resilience"}), "M8": ({"keys"}, {"flutter-checks", "native-config-checks"}),
+    "M9": ({"data"}, {"flutter-checks"}), "M10": ({"keys"}, {"flutter-checks"}),
+}
+
+
+def ai_run(meta, review):
+    """What the AI review covered: (areas, source files left unread). Without a record (the /secure-review skill,
+    older scans) a review that exists counts as all areas."""
+    if not review:
+        return set(), 0
+    ai = meta.get("ai") or {}
+    return set(ai.get("focus") or _ALL), ai.get("unread") or 0
+
+
+def check_state(cat, meta, tools, review):
+    """(state, reason) for a category with no finding: "PASS", "PARTLY CHECKED" or "NOT CHECKED". Only what ran in
+    this scan counts, so a category that nobody looked at never reads as a pass."""
+    areas, scanners = COVERAGE[cat]
+    focus, unread = ai_run(meta, review)
+    rows = [t for t in tools if t["tool"] in scanners and not t.get("na")]
+    ran = [t for t in rows if t["status"] == "ran"]
+    missed = sorted({t["tool"] for t in rows if t["status"] != "ran"})
+    gaps = []
+    if areas & focus:
+        if areas - focus:
+            gaps.append("the AI review did not cover " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in areas - focus))
+        if unread:
+            gaps.append(f"{unread} source file(s) were not read")
+        if cat in ("A01", "M3") and no_route_list(meta, review):
+            gaps.append("there is no list of routes and their login checks")
+        if not gaps:
+            return "PASS", "Checked, nothing found. This is not proof that the area is secure."
+    elif ran and not missed:
+        return "PASS", "Checked by automated rules only, nothing found. This is not proof that the area is secure."
+    if missed:
+        gaps.append(", ".join(missed) + " did not run")
+    if areas & focus or ran:
+        return "PARTLY CHECKED", "Nothing found, but " + "; ".join(gaps) + "."
+    if missed:
+        return "NOT CHECKED", "; ".join(gaps) + "."
+    return "NOT CHECKED", ("Only the AI review can check this, and it did not cover this area in this run." if not scanners
+                           else "The checks for this area were not part of this run.")
+
+
+def no_route_list(meta, review):
+    return bool(meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"))
+
+
+def limited_review(meta, review):
+    """Plain-English list of what the AI review was told to leave out or did not reach; empty for a complete one."""
+    if not review:
+        return []
+    focus, unread = ai_run(meta, review)
+    out = []
+    if _ALL - focus:
+        out.append("The AI review covered only: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in focus)
+                   + ". Not reviewed: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a not in focus) + ".")
+    if unread:
+        out.append(f"The AI review did not read {unread} source file(s). The next scan reads them first.")
+    return out
+
+
 def coverage_gaps(meta, review):
     """Why a clean-looking report must not be read as 'secure': what the review did not cover."""
     if not review:
         return ["AI code review did not run, so this report is automated rules only. Access control, IDOR, CSRF, session and SSRF "
                 "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'."]
-    if meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"):
-        return ["The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
-                "or ownership checks was not established. Treat access control as unreviewed."]
-    return []
+    gaps = limited_review(meta, review)
+    if no_route_list(meta, review):
+        gaps.append("The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
+                "or ownership checks was not established. Treat access control as unreviewed.")
+    return gaps
 
 
 def rating(shown, reviewed=True):
@@ -1258,6 +1337,37 @@ def secret_literals_for(line):
         return secret_literals(t, [{**finding("bandit", "B105", "low", "x"), "file": "a.py", "line": 1}])
 
 
+# Secrets in code samples, also on lines that no scanner flagged (a sample shows the lines around a finding).
+# Every repeat is bounded: a crafted or minified line must not make the match slow.
+_SECRET_NAME = (r"(?:passw(?:or)?d|passphrase|pwd|secret|token|credential|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
+                r"encryption[_\-]?key|signing[_\-]?key|account[_\-]?key|connection[_\-]?string)[\w.\-]{0,40}")
+_QUOTED_SECRET = re.compile(  # name: "value", name = 'value', "name" => "value", define('NAME', 'value')
+    rf"""(?i)({_SECRET_NAME}["'`]?\]?(?:\s{{0,9}}:\s{{0,9}}[A-Za-z]\w{{0,40}})?\s{{0,9}}(?:[:=!]{{1,3}}>?|,)\s{{0,9}})(["'`])((?:(?!\2).){{3,1000}})\2""")
+_PLAIN_SECRET = re.compile(  # NAME=value, name: value, ENV NAME value: only in config files, where a value has no quotes
+    rf"""(?i)^(\s*(?:-\s*)?(?:(?:export|ENV|ARG)\s+)?["']?[\w.\-]{{0,60}}?{_SECRET_NAME}["']?\s{{0,9}}(?:[:=]|(?<=\w)\s)\s{{0,9}})([^\s"'#][^\s#]{{2,}}.*)$""")
+_CONFIG_FILE = re.compile(r"(?i)(^|/)(\.env[^/]*|[^/]*(dockerfile|containerfile|jenkinsfile)[^/]*|"
+                          r"[^/]+\.(ya?ml|env|properties|ini|conf|cfg|toml|tfvars|sh|bash|npmrc))$")
+_TOKEN_FORMATS = re.compile(
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-]{16,}|xox[abeoprs]-[\w\-]{10,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_\w{10,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]{8,}\.eyJ[\w\-]{8,}\.[\w\-]*|"
+    r"(?<=://)[^\s:/@\"']{0,100}:[^\s/@\"']{1,200}(?=@)|^[\s\"']*[A-Za-z0-9+/]{40,}={0,2}[\s\"',;+]*$", re.M)
+# A reference to a secret, not a secret: ${DB_PASSWORD}, $TOKEN, {{ secret }}, <your-token>, true, 3600
+_REFERENCE = re.compile(r"""(?i)^(?:\$|\{\{|<|%|!|&|\*|\||>|process\.env|os\.environ|env\(|true\b|false\b|null\b|none\b|\d{1,6}$)""")
+
+
+def mask_secrets(text, file=""):
+    """Replace secret values in a piece of source code. `file` decides if values without quotes count (config files)."""
+    if not text:
+        return text
+    # words with spaces and no digit are a message ("Enter your password"), not a secret
+    prose = lambda v: " " in v and not re.search(r"\d", v)
+    text = _QUOTED_SECRET.sub(lambda m: m.group() if _REFERENCE.match(m[3]) or prose(m[3]) else f"{m[1]}{m[2]}[redacted]{m[2]}", text)
+    if _CONFIG_FILE.search(file or ""):
+        text = "\n".join(m[1] + "[redacted]" if (m := _PLAIN_SECRET.match(l)) and not _REFERENCE.match(m[2]) else l
+                         for l in text.split("\n"))
+    return _TOKEN_FORMATS.sub("[redacted]", text)
+
+
 def redact(value, secrets):
     if isinstance(value, dict):
         return {k: redact(v, secrets) for k, v in value.items()}
@@ -1269,12 +1379,101 @@ def redact(value, secrets):
     return value
 
 
+def recheck_test(scan, review):
+    """A function that says whether this run looked again for an earlier finding, so its absence means Fixed.
+    The same check must have run on that file: a scanner-only run says nothing about what the AI review found."""
+    import history
+    meta, root = scan["meta"], Path(scan["meta"]["root"])
+    mode, changed = meta["mode"], meta.get("changedFiles")
+    focus, unread = ai_run(meta, review)
+    read = set(review.get("reviewed") or [])
+
+    def tool_ran(rec):
+        file, best = rec.get("file"), None
+        rows = [t for t in scan["tools"] if t["tool"] == rec["source"]]
+        if rec["source"] == "osv-scanner" and Path(file or "").name in NODE_LOCKS:
+            # npm packages: osv-scanner reads them only without node_modules, else web-secure-verification does
+            npm = [t for t in scan["tools"] if t["tool"] == "web-secure-verification"]
+            return any(t["status"] == "ran" and file in t.get("lockfiles", ()) for t in rows) or \
+                bool(npm) and all(t["status"] == "ran" for t in npm)
+        if not file:
+            return bool(rows) and all(t["status"] == "ran" for t in rows)
+        for t in rows:  # the most specific project that holds the file decides (web/ before .)
+            proj = os.path.normpath(t["project"])
+            if proj == "." or file == proj or file.startswith(proj + "/"):
+                if best is None or len(proj) > len(best[0]):
+                    best = (proj, t)
+        return bool(best) and best[1]["status"] == "ran" and \
+            (rec.get("rule") or "").split(":")[0] not in best[1].get("skipped_rules", ())
+
+    def rechecked(rec):
+        file = rec.get("file")
+        if rec.get("source") == "gitleaks":  # deleting the line leaves the secret in git history: only a full scan can tell
+            return mode == "full" and tool_ran(rec)
+        if file and root.is_dir() and not (root / file).exists():
+            # The code is gone, if it was ever there: an anchor proves that the review pointed to a real line.
+            return rec.get("source") != "ai" or bool(rec.get("anchor")) or (mode == "full" and focus >= _ALL)
+        if rec.get("source") == "ai":
+            if not file:  # about the project as a whole: only a complete review of all of it can tell
+                return mode == "full" and focus >= _ALL and not unread
+            return focus >= _ALL and file in read
+        return history.covered(file, mode, changed) and tool_ran(rec)
+
+    return rechecked
+
+
+def check_locations(root, findings):
+    """No evidence, no confirmed finding: an AI finding must point to a file and a line that exist. One that does
+    not is kept, but as "Needs manual test", with the reason."""
+    if not Path(root).is_dir():
+        return
+    for f in findings:
+        if f.get("source") != "ai" or f["status"] != "confirmed" or f.get("category", "security") != "security":
+            continue
+        serious = f["severity"] in ("critical", "high")
+        if not f.get("file"):
+            problem = "The review gave no file for it." if serious else None
+        elif not f.get("line"):
+            exists = source_line(root, f["file"], 1) is not None
+            problem = f"The file {f['file']} was not found in the project." if not exists else \
+                "The review gave no line for it." if serious else None
+        else:
+            problem = None if source_line(root, f["file"], f["line"]) is not None else \
+                f"{f['file']}:{f['line']} does not exist in the project."
+        if problem:
+            f["status"], f["evidence_problem"] = "suspicion", problem + " Check it by hand before you rely on it."
+
+
+def add_anchors(root, findings):
+    """Remember the flagged line (hashed) so history can follow a finding when its line number changes."""
+    import history
+    for f in findings:
+        if f.get("file") and f.get("line") and not is_secret_finding(f):
+            line = source_line(root, f["file"], f["line"])
+            if line:
+                f["anchor"] = history.anchor(line)
+
+
+def source_line(root, file, line):
+    """One line of a project file, or None when the file or the line does not exist (or is outside the project)."""
+    root = Path(root).resolve()
+    try:
+        p = (root / file).resolve()
+        if root not in p.parents or line < 1:
+            return None
+        return p.read_text(encoding="utf-8", errors="ignore").splitlines()[line - 1]
+    except (OSError, IndexError, ValueError, TypeError):
+        return None
+
+
 def cmd_report(a):
     d = Path(a.dir).resolve()
     scan = json.loads((d / "scan.json").read_text())
     review = json.loads((d / "review.json").read_text()) if (d / "review.json").exists() else {}
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
+    check_locations(scan["meta"]["root"], merged)
+    add_anchors(scan["meta"]["root"], merged)
     review = redact(review, secrets)
     import report_html
     import history
@@ -1284,17 +1483,23 @@ def cmd_report(a):
         today = scan["meta"]["date"][:10]
         shown = [f for f in merged if f["status"] != "false-positive"]
         combined, fixed, counters = history.reconcile(
-            hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today)
+            hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today,
+            recheck_test(scan, review), [f for f in merged if f["status"] == "false-positive"])
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
         history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
-    report_html.attach_evidence(scan["meta"]["root"], merged)  # flagged source lines, redacted with everything else
+    report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
+    for f in merged:
+        for k in ("detail", "before", "after"):  # scanners and the review quote code here too
+            if isinstance(f.get(k), str):
+                f[k] = mask_secrets(f[k], f.get("file"))
     findings = redact(merged, secrets)
     fixed = redact(fixed, secrets)
     (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
+    print(f"GDPR: {report_html.gdpr_status(review.get('gdpr'))[0]}")
     for g in coverage_gaps(scan["meta"], review):
         print(f"WARNING: {g}")
     for f in shown[:60]:
@@ -1546,9 +1751,36 @@ def cmd_selftest(_):
     assert "Why:</b> no lockfile" in skipped and "Not covered:" in skipped and "1 check(s) did not run" in skipped
     grouped = render(scan, {}, rep)
     assert grouped.count("<details class='finding'") == 1 and "and 1 more place(s)" in grouped and "a2.js:2" in grouped
+    assert "id='f-SEC-02'" in grouped, "every id in a grouped card is a link target"
+    linked = render(scan, {"top_risks": [{"title": "Gone", "ids": ["A009"]}, {"title": "Real", "ids": ["F1"]}]}, [dict(rep[0])])
+    hrefs, targets = set(re.findall(r"href=['\"]#([^'\"]+)", linked)), set(re.findall(r"id=['\"]([^'\"]+)", linked))
+    assert hrefs <= targets and "Gone.</strong>" in linked and "Gone.</strong> (" not in linked, hrefs - targets  # unknown id: no dead link
+    # a category is PASS only when this run really checked it
+    m0 = {**scan["meta"], "stacks": ["node-api"]}
+    state = lambda cat, tools, rv, **m: check_state(cat, {**m0, **m}, tools, rv)[0]
+    secrets_only, sg = [tool("gitleaks", ".", "ran")], tool("semgrep", ".", "ran")
+    assert {state(k, secrets_only, {}) for k in OWASP} == {"NOT CHECKED"}
+    assert state("A03", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
+    assert state("A05", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
+    assert state("A05", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
+    full_rv = {"routes": [{"path": "/"}]}
+    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A06"}, "the AI review does not check known CVEs"
+    assert state("A01", [], {"summary": {}}) == "PARTLY CHECKED"  # no route list: access control is not a pass
+    quick = {"ai": {"focus": ["authz", "data", "keys"], "unread": 0}}
+    assert state("A07", [], full_rv, **quick) == "NOT CHECKED" and state("A01", [], full_rv, **quick) == "PARTLY CHECKED"
+    assert state("A03", [], full_rv, **quick) == "PASS"
+    assert state("A03", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
+    page_q = render({**scan, "findings": [], "meta": {**m0, **quick}}, full_rv, [])
+    assert "Not reviewed: Authentication, Endpoints, Confidentiality" in page_q and "This was a limited review" in page_q
+    assert "This was a limited review" not in render({**scan, "findings": [], "meta": m0}, full_rv, [])
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])
+    gd = {"business": "Online pharmacy", "applies": "yes", "regions": [{"name": "EU", "evidence": "de.json"}],
+          "personal_data": ["<email>"], "checks": [{"id": "G1", "status": "fail", "title": "Consent", "evidence": "a.js:1"}, "junk"]}
+    page = render(scan, {"gdpr": gd}, [])
+    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "GDPR compliance" in page
+    assert "Not assessed" in render(scan, {}, []) and "no gaps visible" in render(scan, {"gdpr": {"checks": [{"status": "pass"}]}}, [])
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
     assert "route inventory" in render(srv, {"summary": {}}, []) and "route inventory" not in render(srv, {"routes": [{"method": "GET", "path": "/", "auth": "none"}]}, [])
     assert not coverage_gaps({**srv["meta"], "mode": "deps"}, {"summary": {}})
@@ -1574,6 +1806,34 @@ def cmd_selftest(_):
         assert secrets == {"secret123"}, secrets
         assert redact({"note": ["signed with 'secret123' via POST /login"]}, secrets) == \
             {"note": ["signed with '[redacted]' via POST /login"]}
+    fake = "FakePassw0rd99"  # secret values near a finding never reach the report, flagged or not
+    for file, line in (("docker-compose.yml", f"      POSTGRES_PASSWORD: {fake}"), ("docker-compose.yml", f"      - DB_PASSWORD={fake}"),
+                       (".env.production", f"API_KEY={fake}"), ("Dockerfile", f"ENV DB_PASSWORD {fake}"), ("app.properties", f"spring.datasource.password={fake}"),
+                       ("a.ts", f"const jwtSecret: string = '{fake}';"), ("a.ts", f"password: `{fake}`,"), ("a.json", f'"password": "{fake}"'),
+                       ("a.php", f"'password' => '{fake}',"), ("a.php", f"define('DB_PASSWORD', '{fake}');"), ("a.py", f"if password == '{fake}':"),
+                       ("a.js", f"connect('postgres://app:{fake}@db:5432/x')"), ("a.js", "const k = 'AKIA" + "A1B2C3D4E5F6G7H8'"),
+                       ("key.ts", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7")):
+        got = mask_secrets(line, file)
+        assert "[redacted]" in got and fake not in got and "A1B2C3D4" not in got, (file, line, got)
+    for file, line in (("a.ts", "const token = req.headers.authorization;"), ("a.ts", "password: process.env.DB_PASSWORD,"),
+                       ("docker-compose.yml", "      POSTGRES_PASSWORD: ${DB_PASSWORD}"), ("docker-compose.yml", "    image: postgres:latest"),
+                       ("a.yml", "tokenExpiry: 3600"), ("a.ts", "await this.repo.findOne({ where: { id } });"), ("a.ts", "url: 'https://api.example.com/v1'"),
+                       ("a.ts", "if (!user.password) throw new Error('x');"), ("a.ts", "passwordRequired: 'Enter your password',"), ("Dockerfile", "FROM node:latest")):
+        assert mask_secrets(line, file) == line, (file, line, mask_secrets(line, file))
+    import time
+    t0 = time.process_time()
+    for w in ("token" * 400, "secret-" * 300, "-" * 2000, "://a:" * 400, "token: a " * 220):
+        mask_secrets(w, "a.yml")
+    assert time.process_time() - t0 < 2, "a crafted line must not make the report hang"
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "docker-compose.yml").write_text(f"db:\n  image: postgres:latest\n  environment:\n    POSTGRES_PASSWORD: {fake}\n")
+        Path(t, "scan.json").write_text(json.dumps({"meta": {**scan["meta"], "root": t}, "tools": [], "findings": [
+            {**finding("iac-checks", "latest", "low", "latest tag", "docker-compose.yml", 2), "id": "F001"}]}))
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_report(argparse.Namespace(dir=t, history=None))
+        page_s = Path(t, "report.html").read_text()
+        assert fake not in page_s and "POSTGRES_PASSWORD: [redacted]" in page_s
     with tempfile.TemporaryDirectory() as t:
         d = Path(t)
         (d / "package.json").write_text('{"dependencies":{"a":"latest","b":"github:x/y","c":"^1.0.0"}}')
@@ -1612,7 +1872,7 @@ def cmd_selftest(_):
         assert [f["hist_status"] for f in combined2] == ["open", "new"] and combined2[1]["did"] == "SEC-03"  # counter not reused
         assert [f["did"] for f in fx2] == ["SEC-02"] and fx2[0]["status"] == "fixed" and fx2[0]["fixed_at"] == "2026-01-08"
         h2 = history.snapshot(h1["findings"], combined2, fx2, ctr2, 2, "2026-01-08")
-        assert h2["findings"][history.key_of(b1)]["status"] == "fixed"  # kept, so a comeback is recognised
+        assert h2["findings"]["SEC-02"]["status"] == "fixed"  # kept, so a comeback is recognised
 
         # scan 3, diff that never touches b.ts: a prior Fixed finding there must not be reprocessed or relisted
         combined3, fx3, _ = history.reconcile(h2, [dict(a1)], "diff", ["a.ts"], "2026-01-09")
@@ -1625,6 +1885,63 @@ def cmd_selftest(_):
         # scan 5, diff that DOES touch a.ts and the XSS is gone there: that one finding is fixed
         combined5, fx5, _ = history.reconcile(h2, [], "diff", ["a.ts"], "2026-01-11")
         assert [f["did"] for f in fx5] == ["SEC-01"] and {f["did"] for f in combined5} == {"SEC-03"}  # c.ts carried, untouched
+
+        # two findings with the same rule in one file keep their own ids, also when lines move and one is fixed
+        o1 = {**finding("ai", "idor", "high", "Read any order"), "file": "o.ts", "line": 10, "status": "confirmed", "anchor": history.anchor("find(id)")}
+        o2 = {**o1, "title": "Cancel any order", "line": 90, "anchor": history.anchor("cancel(id)")}
+        both, _, ct = history.reconcile({}, [dict(o1), dict(o2)], "full", None, "2026-02-01")
+        hh = history.snapshot({}, both, [], ct, 1, "2026-02-01")
+        again, fxa, _ = history.reconcile(hh, [dict(o2), dict(o1)], "full", None, "2026-02-02")
+        assert {f["title"]: f["did"] for f in again} == {"Read any order": "SEC-01", "Cancel any order": "SEC-02"} and not fxa, again
+        moved, fxm, _ = history.reconcile(hh, [{**o2, "title": "Reworded", "line": 12}], "full", None, "2026-02-03")
+        assert moved[0]["did"] == "SEC-02" and [f["did"] for f in fxm] == ["SEC-01"], (moved, fxm)
+        old = {"findings": {history.key_of(v): v for v in h1["findings"].values()}, "counters": h1["counters"], "scans": 1}
+        assert [f["did"] for f in history.reconcile(old, [dict(a1)], "full", None, "2026-01-08")[0]] == ["SEC-01"]  # older file format
+
+        # Fixed only when the same check ran again on that file
+        (Path(t) / "src").mkdir()
+        (Path(t) / "src/o.ts").write_text("x\n")
+        ai = {**finding("ai", "idor", "critical", "IDOR", "src/o.ts", 1), "status": "confirmed", "did": "SEC-01"}
+        sast, leak = {**ai, "source": "semgrep", "rule": "xss"}, {**ai, "source": "gitleaks", "rule": "aws"}
+        def again(rec, tools=(), rv=None, **m):
+            meta = {"root": t, "mode": "full", "changedFiles": None, **m}
+            return recheck_test({"meta": meta, "tools": list(tools)}, rv or {})(rec)
+        read, ran = {"reviewed": ["src/o.ts"]}, [tool("semgrep", ".", "ran"), tool("gitleaks", ".", "ran")]
+        assert again(ai, ran, read) and not again(ai, ran), "an AI finding needs a new AI review"
+        assert not again(ai, ran, {"reviewed": ["other.ts"]}) and not again(ai, ran, read, ai={"focus": ["data"]})
+        assert again(sast, ran) and not again(sast, []) and not again(sast, [tool("semgrep", ".", "failed")])
+        assert not again(sast, ran, mode="diff", changedFiles=["z.ts"]) and again(sast, ran, mode="diff", changedFiles=["src/o.ts"])
+        assert again(leak, ran) and not again(leak, ran, mode="diff", changedFiles=["src/o.ts"])  # still in git history
+        assert again({**ai, "file": "deleted.ts", "anchor": "abc"}, []) and again({**sast, "file": "deleted.ts"}, [])
+        assert not again({**ai, "file": "never-existed.ts"}, []) and again({**ai, "file": "never-existed.ts"}, [], read)
+        assert not again({**leak, "file": "deleted.ts"}, [])
+        wide = {**ai, "file": None}  # no file: Fixed only after a complete review of the whole project
+        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}) and not again(wide, [])
+        assert not again(wide, [], read, mode="diff", changedFiles=["src/o.ts"])
+        assert not again(wide, [], read, ai={"focus": ["data"]}) and not again(wide, [], read, ai={"unread": 3})
+        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}), "an extra area does not make a review narrower"
+        wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
+        assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
+        assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])
+        npm = {**ai, "source": "osv-scanner", "rule": "left-pad", "file": "package-lock.json"}
+        (Path(t) / "package-lock.json").write_text("{}")
+        assert again(npm, [tool("osv-scanner", ".", "ran", lockfiles=["package-lock.json"])])
+        assert again(npm, [tool("web-secure-verification", ".", "ran")]) and not again(npm, [tool("osv-scanner", ".", "ran")])
+        one = history.snapshot({}, [{**ai, "id": "A001"}], [], {"security": 1}, 1, "2026-03-01")
+        kept, fxk, _ = history.reconcile(one, [], "full", None, "2026-03-02", lambda r: False)
+        assert not fxk and kept[0]["did"] == "SEC-01" and "id" not in kept[0] and kept[0]["carried"], kept
+        assert history.reconcile(one, [], "full", None, "2026-03-02", lambda r: True, [dict(ai)])[:2] == ([], [])  # dismissed, not fixed
+
+        # an AI finding without a real location is never Confirmed
+        def located(**k):
+            f = {**ai, **k}
+            check_locations(t, [f])
+            return f["status"]
+        assert located() == "confirmed" and located(file="nope.ts") == located(line=99) == located(file="../x.ts") == "suspicion"
+        assert located(file=None, line=None) == "suspicion" and located(file=None, line=None, severity="low") == "confirmed"
+        assert located(line=None) == "suspicion" and located(line=None, severity="medium") == "confirmed"
+        assert located(category="compliance", file=None, line=None) == "confirmed"  # "no privacy policy" has no line
+        assert [f["line"] for f in merge({"findings": []}, {"added": [{**ai, "line": "12-20"}, {**ai, "line": "x"}]})] in ([None, 12], [12, None])
 
         # b.ts's bug comes back: reopened, same id, not a new SEC-04
         combined6, fx6, _ = history.reconcile(h2, [dict(b1)], "full", None, "2026-01-20")
@@ -1660,6 +1977,7 @@ def main():
     s.add_argument("--base")
     s.add_argument("--types", help="comma list of sast,sca,secrets to run (default: all three; empty = none)")
     s.add_argument("--out")
+    s.add_argument("--branch-name", help="branch shown in the report (scan.py checks out a detached copy)")
     s.add_argument("--changed-from", help="file listing the changed paths, one per line (instead of git diff)")
     r = sub.add_parser("report")
     r.add_argument("--dir", required=True)

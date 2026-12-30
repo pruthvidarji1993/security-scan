@@ -115,7 +115,7 @@ main{margin-left:264px;padding:40px 56px 80px;max-width:1180px}
 .chain .node b{display:block;font-size:.85rem}.chain .node span{font-size:.8rem;color:var(--fg-muted)}.chain .goal{border-color:var(--sev-high);background:var(--bg-alt)}
 .chain .arrow{align-self:center;color:var(--fg-muted);font-weight:700}
 .signatures{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:24px}.signature-line{border-top:1px solid var(--fg);margin-top:56px;padding-top:6px}
-.st-ran,.st-confirmed,.st-PASS{color:var(--ok)}.st-failed,.st-FAIL{color:var(--sev-high)}.st-skipped,.st-PARTIAL{color:var(--sev-medium)}
+.st-ran,.st-confirmed,.st-PASS{color:var(--ok)}.st-failed,.st-FAIL{color:var(--sev-high)}.st-skipped,.st-PARTIAL,.st-PARTLY-CHECKED,.st-NOT-CHECKED{color:var(--sev-medium)}
 .empty{color:var(--fg-muted);font-style:italic}.page-footer{margin-top:64px;padding-top:16px;border-top:1px solid var(--border);color:var(--fg-muted);font-size:.8rem}
 .finding>summary:focus-visible,.sidebar button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -153,16 +153,18 @@ cards.forEach(function(c){var ok=selects.every(function(s){return !s.value||c.ge
 if(ok&&q){ok=(c.getAttribute("data-text")||"").indexOf(q)!==-1;}c.hidden=!ok;if(ok){shown+=1;}});
 if(count){count.textContent=shown+" of "+cards.length+" findings";}}
 selects.forEach(function(s){s.addEventListener("change",applyFilters);});if(search){search.addEventListener("input",applyFilters);}if(cards.length){applyFilters();}
-if(location.hash&&location.hash.indexOf("#f-")===0){var t=document.getElementById(location.hash.slice(1));if(t&&t.tagName==="DETAILS"){t.setAttribute("open","");}}
+function cardOf(id){var t=document.getElementById(id);return t&&t.closest("details.finding");}
+if(location.hash&&location.hash.indexOf("#f-")===0){var t=cardOf(location.hash.slice(1));if(t){t.setAttribute("open","");}}
 document.addEventListener("click",function(ev){var a=ev.target.closest&&ev.target.closest('a[href^="#f-"]');if(!a){return;}
-var t=document.getElementById(a.getAttribute("href").slice(1));if(t&&t.tagName==="DETAILS"){t.hidden=false;t.setAttribute("open","");}});
+var t=cardOf(a.getAttribute("href").slice(1));if(t){t.hidden=false;t.setAttribute("open","");}});
 })();
 """
 
 
-def attach_evidence(root, findings, context=2, max_lines=12):
+def attach_evidence(root, findings, context=2, max_lines=12, mask=lambda text, file: text):
     """Add the flagged source lines (with a little context) to each finding, so the report shows the code.
-    Secret findings get none; cmd_report redacts literals on flagged lines afterwards as a second guard."""
+    Secret findings get none. `mask` hides secret values, because the lines around a finding can hold a password
+    that no scanner flagged; cmd_report redacts literals on flagged lines afterwards as a second guard."""
     root = Path(root).resolve()
     cache = {}
     for f in findings:
@@ -178,7 +180,8 @@ def attach_evidence(root, findings, context=2, max_lines=12):
         a, b = max(1, f["line"] - context), min(len(lines), f["line"] + context)
         if a > b:
             continue
-        code = "\n".join(l[:200] for l in lines[a - 1:b][:max_lines])
+        # masked before the lines are cut: a cut quote would hide the end of the value from the pattern
+        code = "\n".join(l[:200] for l in mask("\n".join(l[:2000] for l in lines[a - 1:b][:max_lines]), f["file"]).split("\n"))
         f["evidence"] = [{"loc": f"{f['file']}:{a}-{b}" if b > a else f"{f['file']}:{a}", "code": code}]
 
 
@@ -207,6 +210,58 @@ def score_verdict(score, crit, high):
     return "Fair. Plan the remaining fixes."
 
 
+GDPR_STATUS = {"pass": ("PASS", "Seen in code"), "fail": ("FAIL", "Gap"), "not-verified": ("PARTIAL", "Cannot tell from code"),
+               "not-applicable": ("", "Not applicable")}
+
+
+def gdpr_checks(gdpr):
+    """The AI's answer is untrusted in shape: keep only check rows that are objects."""
+    rows = gdpr.get("checks") if isinstance(gdpr, dict) else None
+    return [c for c in rows if isinstance(c, dict)] if isinstance(rows, list) else []
+
+
+def gdpr_status(gdpr):
+    """(headline, gaps). Never "compliant": reading code cannot establish that."""
+    checks = gdpr_checks(gdpr)
+    if not checks:
+        return "Not assessed (the GDPR review did not run in this scan)", 0
+    gaps = sum(c.get("status") == "fail" for c in checks)
+    unknown = sum(c.get("status") == "not-verified" for c in checks)
+    head = f"{gaps} gap(s) found" if gaps else "no gaps visible in the code"
+    if unknown:
+        head += f", {unknown} check(s) cannot be judged from code"
+    return head, gaps
+
+
+def gdpr_section(gdpr, e):
+    head, _ = gdpr_status(gdpr)
+    if not gdpr_checks(gdpr):
+        return f"<p class='empty'>{e(head)}.</p>"
+    lst = lambda v: [x for x in v if x] if isinstance(v, list) else []
+    regions = "; ".join(f"{r.get('name')} ({r.get('evidence', '')})" if isinstance(r, dict) else str(r)
+                        for r in lst(gdpr.get("regions")))
+    applies = {"yes": "Yes", "likely": "Likely", "no": "No sign that it applies"}.get(gdpr.get("applies"), "Unknown from the code")
+    other = ", ".join(str(x) for x in lst(gdpr.get("other_laws")))
+    facts = [("Business", gdpr.get("business") or "Not identified"), ("Regions served", regions or "Not identified"),
+             ("Does GDPR apply?", f"{applies}. {gdpr.get('why', '')}".strip()),
+             ("Personal data handled", ", ".join(str(x) for x in lst(gdpr.get("personal_data"))) or "None found")]
+    if other:
+        facts.append(("Other privacy laws that may apply", other))
+    rows = ""
+    for c in gdpr_checks(gdpr):
+        cls, label = GDPR_STATUS.get(c.get("status"), ("PARTIAL", "Cannot tell from code"))
+        rows += (f"<tr><td>{e(c.get('id'))}</td><td>{e(c.get('title'))}<br><small class='kpi-note'>{e(c.get('article'))}</small></td>"
+                 f"<td class='st-{cls}'><strong>{label}</strong></td><td>{e(c.get('evidence'))}</td><td>{e(c.get('fix'))}</td></tr>")
+    when = f" Assessed on {str(gdpr['assessed'])[:10]}." if gdpr.get("assessed") else ""
+    return (f"<p><strong>Result: {e(head)}.</strong>{e(when)}</p>"
+            "<div class='table-wrap'><table class='data-table'><tbody>"
+            + "".join(f"<tr><th scope='row'>{a}</th><td>{e(b)}</td></tr>" for a, b in facts) + "</tbody></table></div>"
+            "<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>ID</th><th scope='col'>Requirement</th>"
+            f"<th scope='col'>Result</th><th scope='col'>Evidence</th><th scope='col'>What to do</th></tr></thead><tbody>{rows}</tbody></table></div>"
+            "<p class='kpi-note'>Based on reading the code only. This is not legal advice and not a certification of compliance: "
+            "contracts, processes and policies outside the repository were not seen.</p>")
+
+
 def render(sr, scan, review, findings, fixed=None, scan_number=1):
     e = lambda s: html.escape(str(s if s is not None else ""))
     meta, summary = scan["meta"], review.get("summary", {})
@@ -217,6 +272,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     fixed = fixed or []
     new_n = sum(f.get("hist_status") == "new" for f in shown)
     reopened_n = sum(f.get("hist_status") == "reopened" for f in shown)
+    carried_n = sum(bool(f.get("carried")) for f in shown)
     tracked = scan_number > 1  # scan 1 has no earlier scan to compare against: every finding is trivially "new"
 
     # ---- display ids (SEC-01, QLT-01 ...), numbered in severity order (kept across scans when the
@@ -230,7 +286,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         f["title_full"] = f["title"]
         if len(f["title"]) > 110:  # scanners join several advisories into one title; keep lists readable
             f["title"] = f["title"][:107].rsplit(" ", 1)[0].rstrip(",: ") + "..."
-        did[f.get("id")] = f["did"]
+        if f.get("id"):
+            did[f["id"]] = f["did"]
         f.setdefault("rule", "")
     by_cat = lambda c: [f for f in shown if f.get("category", "security") == c]
     security, quality = by_cat("security"), [f for f in shown if f.get("category", "security") != "security"]
@@ -297,19 +354,22 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
              f"<rect class='meter-fill' x='0' y='0' width='{3.2 * score:.1f}' height='12' rx='6'/></svg>")
     caption = score_verdict(score, crit, high) if reviewed else (
         "Automated checks only. The AI review did not run, so access-control flaws are not counted and this score is an upper bound.")
+    if sr.limited_review(meta, review):
+        caption += " This was a limited review, so the real score can be lower. See Scope and method."
     kpi = lambda v, l, n="": f"<div class='kpi'><div class='kpi-value'>{v}</div><div class='kpi-label'>{l}</div><div class='kpi-note'>{n}</div></div>"
     top_risks = review.get("top_risks") or [
         {"title": g[0]["title"].split(". ")[0][:100], "text": g[0].get("detail", "")[:200], "ids": [x["did"] for x in g[:3]]} for g in top[:5]]
     risks_html = "".join(
         f"<li><strong>{e(r.get('title'))}.</strong> {e(r.get('text', ''))} "
-        f"({', '.join(link_by(r.get('ids') or [], did, e))})</li>" for r in top_risks)
+        + (f"({', '.join(refs)})" if (refs := link_by(r.get('ids') or [], did, e)) else "") + "</li>" for r in top_risks)
     n_all = len(security)
     since_html = ""
     if tracked:
         fixed_list = "".join(f"<li>{e(f.get('title') or '')} <code>{e(loc(f))}</code> <span class='kpi-note'>fixed {e(f.get('fixed_at', ''))}</span></li>" for f in fixed)
         since_html = (f"<p class='kpi-note'>Scan #{scan_number} for this project. "
                       f"{new_n} new finding(s){f', {reopened_n} reopened' if reopened_n else ''} since the last scan"
-                      f"{f', {len(fixed)} fixed' if fixed else ''}.</p>"
+                      f"{f', {len(fixed)} fixed' if fixed else ''}"
+                      f"{f', {carried_n} open from earlier and not checked again in this scan' if carried_n else ''}.</p>"
                       + (f"<details><summary>Show {len(fixed)} fixed since last scan</summary><ul>{fixed_list}</ul></details>" if fixed else ""))
     sections.append(("summary", "Executive summary", f"""
 <div class="hero"><div><div class="hero-figure">{score}</div><div class="hero-caption">Security score (0 to 100)</div></div>
@@ -339,6 +399,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     sections.append(("context", "Risk and legal context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
 {ctx_html}<h3>Rules that may apply</h3><p>This is not legal advice. Please check these points with a lawyer.</p><ul>{rules_html}</ul>"""))
 
+    sections.append(("gdpr", "GDPR compliance", gdpr_section(review.get("gdpr"), e)))
+
     # Scope and method
     tool_rows = "".join(
         f"<tr><td>{e(t['tool'])}<br><small class='kpi-note'>{e(sr.TOOL_DESC.get(t['tool'], ''))}</small></td><td>{e(t['project'])}</td>"
@@ -346,6 +408,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     ai_note = ("Access control, session, injection, SSRF/CSRF and platform checks that scanners cannot see" if reviewed else
                "Did not run (disabled, no source in scope, or it failed). Access control, CSRF, session and SSRF were NOT checked.")
     not_run = [t for t in scan["tools"] if t["status"] in ("skipped", "failed")]
+    second = review.get("second_check") or {}
+    second_text = (f" A second AI pass tried to disprove {second.get('checked', 0)} of {second['total']} Critical and High findings "
+                   f"and changed {second.get('changed', 0)}." if second.get("total") else "")
     gaps = "".join(f"<div class='warn'><strong>Coverage warning.</strong> {e(g)}</div>" for g in sr.coverage_gaps(meta, review))
     if not_run:
         gaps += (f"<div class='warn'><strong>{len(not_run)} check(s) did not run</strong> ({e(', '.join(sorted({t['tool'] for t in not_run})))}). "
@@ -360,7 +425,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 <tr><td>Project</td><td>{e(meta['project'])} ({e(', '.join(meta['stacks']) or 'stack not detected')})</td></tr>
 <tr><td>Branch</td><td>{e((meta.get('branch') or 'not a git repository') + (f" ({meta['commit']})" if meta.get('commit') else ''))}</td></tr>
 <tr><td>Scope</td><td>{e(scope_text)}. {e(sr.scan_options(meta))}.</td></tr>
-<tr><td>Method</td><td>Static review. Automated scanners plus {'an AI code review that reads the files one by one and checks every finding' if reviewed else 'no AI review in this run'}. The application was not run and no live system was tested.</td></tr>
+<tr><td>Method</td><td>Static review. Automated scanners plus {'an AI code review that reads the files one by one and checks every finding' if reviewed else 'no AI review in this run'}. The application was not run and no live system was tested.{e(second_text)}</td></tr>
 <tr><td>Date</td><td>{e(sr._fmt_date(meta['date']))}</td></tr>
 <tr><td>Not included</td><td>Live servers, cloud accounts, database content, DNS, web server settings, load tests and design review.</td></tr></tbody></table></div>
 <h3>How we rate a finding</h3><p>We look at two things: how easy the attack is, and how bad the result is.</p>
@@ -394,7 +459,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     if mroots:
         msec = [f for f in security if in_mobile(f)]
         mrows = "".join(
-            f"<tr><td>{k}</td><td>{v}</td><td>{n or ('-' if reviewed or k not in sr.MOBILE_AI_ONLY else 'not checked (AI review did not run)')}</td></tr>"
+            f"<tr><td>{k}</td><td>{v}</td><td>{n or {'PASS': '-', 'PARTLY CHECKED': 'partly checked', 'NOT CHECKED': 'not checked'}[sr.check_state(k, meta, scan['tools'], review)[0]]}</td></tr>"
             for k, v in sr.MOBILE.items() for n in [sum(sr.mobile_category(f) == k for f in msec)])
         mobile_html = (f"<h3>OWASP Mobile Top 10 (2024) coverage</h3><p>Mobile app detected. Includes rooted-device and jailbreak detection (M7).</p>"
                        f"<div class='table-wrap'><table class='data-table'><thead><tr><th>ID</th><th>Category</th><th>Findings</th></tr></thead><tbody>{mrows}</tbody></table></div>"
@@ -420,10 +485,13 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 ("OWASP Top 10:2021", e(f"{f['owasp']} {sr.OWASP.get(f['owasp'], '')}") if f.get("owasp") else "Not mapped")]
         if mroots and sr.mobile_category(f) and in_mobile(f):
             rows.append(("OWASP Mobile 2024", e(f"{sr.mobile_category(f)} {sr.MOBILE.get(sr.mobile_category(f), '')}")))
+        if f.get("carried"):
+            rows.append(("Last check", "Found in an earlier scan. This scan did not check it again, so it stays open."))
         if f.get("cwe"):
             rows.append(("CWE", e(f["cwe"])))
         rows.append(("Check ID", e(f"{f['source']}:{f['rule']}".strip(':') + (f" · {f['id']}" if f.get("id") else ""))))
         evidence = "".join(f"<p class='evloc'>{e(x['loc'])}</p><pre><code>{e(x['code'])}</code></pre>" for x in f.get("evidence") or [])
+        evidence += f"<p><strong>Not confirmed:</strong> {e(f['evidence_problem'])}</p>" if f.get("evidence_problem") else ""
         evidence += f"<p><strong>Attack path:</strong> {e(f['trace'])}</p>" if f.get("trace") else ""
         fixbox = ""
         if f.get("before") or f.get("after"):
@@ -444,7 +512,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
                 f"data-area='{AREA.get(f.get('category', 'security'), 'Security')}' data-source='{e('AI review' if f['source'] == 'ai' else f['source'])}' data-text='{e(text)}'>"
                 f"<summary><span class='badge sev-{SEV_CLASS[f['severity']]}'>{SEV_LABEL[f['severity']]}</span><span class='fid'>{e(f['did'])}{hist_badge}</span>"
                 f"<span class='ftitle'>{e(f['title'])}{f' ({len(g)})' if many else ''}</span><span class='score' title='Effort to fix'>{e(score_lbl)}</span>"
-                f"<span class='floc'>{e(loc(f))}</span></summary><div class='finding-body'><dl>"
+                f"<span class='floc'>{e(loc(f))}</span></summary><div class='finding-body'>"
+                + "".join(f"<span id='f-{e(x['did'])}'></span>" for x in g[1:]) + "<dl>"
                 + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + f"</dl>{body}</div></details>")
 
     def options(attr, label, values):
@@ -470,8 +539,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     if chains:
         def node(s, goal=False):
             ref = s.get("ref") or ""
-            d = did.get(ref) or ref
-            head = link_by([ref], did, e)[0] if d in did.values() else e(d)
+            head = "".join(link_by([ref], did, e))
             return (f"<div class='node{' goal' if goal else ''}'><b>{head}</b>"
                     f"<span>{e(s.get('label', ''))}</span></div>")
         ch_html = "".join(
@@ -526,11 +594,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
             st, note = "FAIL", f"{len(hit)} finding(s): " + ", ".join(link(f) for f in hit[:6])
         elif hit:
             st, note = "PARTIAL", f"{len(hit)} unconfirmed result(s): " + ", ".join(link(f) for f in hit[:6])
-        elif reviewed or k not in sr.AI_ONLY:
-            st, note = "PASS", "Checked, nothing found. This is not proof that the area is secure."
         else:
-            st, note = "NOT VERIFIED", "Only the AI review can check this and it did not run."
-        owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.split()[0]}'><strong>{st}</strong></td><td>{note}</td></tr>"
+            st, note = sr.check_state(k, meta, scan["tools"], review)
+        owasp_rows += f"<tr><td>{k}</td><td>{e(v)}</td><td class='st-{st.replace(' ', '-')}'><strong>{st}</strong></td><td>{note}</td></tr>"
     unmapped = sum(not f.get("owasp") for f in security)
     pk = [f for f in security if f["source"] in PACKAGE_SOURCES or "npm" in f.get("rule", "") or f.get("owasp") == "A06"]
     pk_html = ("<h3>B. Packages to update</h3><div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>Finding</th><th scope='col'>Rating</th>"
@@ -544,7 +610,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 {''.join(f"<tr><td>{e(t['tool'])}</td><td>{e(sr.TOOL_DESC.get(t['tool'], ''))}</td><td>{e(t['status'])}, {t['count']} raw result(s)</td></tr>" for t in scan['tools'])}
 <tr><td>AI code review</td><td>{e(ai_note)}</td><td>{'ran' if reviewed else 'skipped'}</td></tr></tbody></table></div>
 {pk_html}
-<h3>C. Checklist status (OWASP Top 10, 2021)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. NOT VERIFIED: could not be checked in this run.</p>
+<h3>C. Checklist status (OWASP Top 10, 2021)</h3><p>PASS: checked, nothing found. PARTIAL: reported by a tool, not confirmed. FAIL: confirmed problem. PARTLY CHECKED: nothing found, but a part was not checked. NOT CHECKED: not part of this run.{' This scan looked only at the changed files.' if meta['mode'] == 'diff' else ''}</p>
 <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Note</th></tr></thead><tbody>{owasp_rows}</tbody></table></div>
 <p class="kpi-note">{unmapped} finding(s) are not mapped to an OWASP category.</p>
 <h3>D. All findings</h3><div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">ID</th><th scope="col">Severity</th><th scope="col">Title</th><th scope="col">Location</th><th scope="col">Effort</th></tr></thead><tbody>{all_rows}</tbody></table></div>
@@ -575,7 +641,9 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
 
 
 def link_by(ids, did, e):
-    return [f"<a href='#f-{e(did.get(i, i))}'>{e(did.get(i, i))}</a>" for i in ids]
+    """Links for finding ids. An id that is not in this report (dismissed, or never existed) is left out: no dead links."""
+    known = set(did.values())
+    return [f"<a href='#f-{e(d)}'>{e(d)}</a>" for d in dict.fromkeys(did.get(i, i) for i in ids) if d in known]
 
 
 def tool_note(sr, t, e):

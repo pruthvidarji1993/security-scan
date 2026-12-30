@@ -102,6 +102,9 @@ stack-specific checks were not available.
   it, and severity. Read entry points first (routes, API handlers, middleware,
   auth, config) - do not read the whole repo.
 
+**GDPR.** After the code review, follow `references/gdpr.md` over the whole repo (region and business from the
+code, then every check) and put its JSON under `"gdpr"` in `review.json`.
+
 ## 3. Verify - every finding, before it is reported
 
 A review that cries wolf gets ignored, and then the real finding gets ignored
@@ -110,6 +113,8 @@ with it.
 - **Critical and high**: open the file, confirm the line, and construct the
   exploit - who sends what, and what they get. If you cannot, it is a
   `suspicion` or a `false-positive`, not `confirmed`.
+- **Real locations only**: `file` is a path in the project and `line` is a number that exists in it. The report
+  step checks this, and shows a finding without a real location as "Needs manual test", not Confirmed.
 - **Medium and low**: verify one instance per rule, then give the rule a
   verdict (`rules` below) instead of checking hundreds of identical hits.
 - **Duplicates** (the same secret from gitleaks and web-secure-verification,
@@ -128,7 +133,7 @@ with it.
 - **Never write a secret value** - in chat, in `review.json` notes, titles or
   fixes, or in the summary - even weak or placeholder ones like `secret123` or
   `dev`. Write "the hardcoded JWT secret in server.js:7", never the value.
-  (The report step also redacts literals on flagged lines as a safety net.)
+  (The report step also masks secret values in code samples and details as a safety net.)
 - **Mobile apps**: check the OWASP Mobile Top 10 (2024) and MASVS-RESILIENCE. The `mobile-resilience`
   scanner only reports when there is no root / jailbreak check at all; judge whether the check that
   exists is real (see the checklists) and how sensitive the app is (payments, health, identity) before
