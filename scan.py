@@ -2,10 +2,11 @@
 """Unattended security scan of every git repo under the configured roots.
 
 Per repo: deterministic scan (secure-review skill) -> best-effort AI review via
-headless `claude -p` -> HTML report. The branch with the newest commit is the one scanned. A repo is rescanned only
-when that commit moved, and then only the commits since the last completed scan. A folder without git
+headless `claude -p` -> HTML report. The branch you have checked out is the one scanned (--branch picks another). A repo is rescanned only
+when that branch's commit moved, and then only the commits since the last completed scan. A folder without git
 history is scanned as it is. Stdlib only. Usage: scan.py [path...] [--full] [--combine] [--fail-on critical|high] [--selftest]
 With --combine and two or more paths: also one summary page, with checks between the repositories.
+With --fail-on --strict: findings that "need a manual test" fail the build too.
 With --fail-on: exit 1 = open findings at that level or worse, exit 2 = the scan could not check everything.
 """
 import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
@@ -37,7 +38,7 @@ def die(msg):
 
 
 VALUE_FLAGS = ("--model", "--types", "--focus", "--speed", "--branch", "--fail-on")
-BARE_FLAGS = ("--no-ai", "--no-open", "--full", "--combine", "--selftest")
+BARE_FLAGS = ("--no-ai", "--no-open", "--full", "--combine", "--strict", "--selftest")
 
 
 def parse_paths(argv):
@@ -66,7 +67,7 @@ def choose_fail_on(argv):
     return v
 
 
-def gate(history, level):
+def gate(history, level, strict=False):
     """(open findings at `level` or worse, how many more need a manual test) from the findings history, which holds
     every finding still open, also those carried from earlier scans. None = there is no history to judge from.
     Unverified scanner results count: without the AI review nothing is ever "confirmed"."""
@@ -75,8 +76,8 @@ def gate(history, level):
         return None
     levels = ("critical",) if level == "critical" else ("critical", "high")
     rows = [f for f in stored.values() if f.get("severity") in levels and f.get("category", "security") != "quality"]
-    return ([f for f in rows if f.get("status") in ("confirmed", "unverified")],
-            sum(f.get("status") == "suspicion" for f in rows))
+    open_ = ("confirmed", "unverified") + (("suspicion",) if strict else ())
+    return ([f for f in rows if f.get("status") in open_], 0 if strict else sum(f.get("status") == "suspicion" for f in rows))
 
 
 class Heartbeat:
@@ -658,15 +659,39 @@ def q(n):
     return f"Question {n + ASK} of {3 + ASK}"
 
 
-def cost_hint(paths, per_round=40):
-    """What a first AI review of these folders roughly costs, from the README's measured $0.30-0.50 per round."""
-    n = sum(len(review_files(p, {})) if is_git(p) else len([f for f in list_files(p) if is_source(f)])
-            for p in paths if p.is_dir())
+ROUND_COST = (0.30, 0.50)  # dollars per round, measured on real runs (README, Time and cost)
+EXTRA_ROUNDS = 3  # business profile, compliance and the second check, roughly one round each
+HIGH_COST = 5.0  # a first review that may cost more than this (dollars) needs a typed "yes"
+
+
+def cost_estimate(paths, max_files=40, max_kb=250):
+    """(files, rounds) of a first AI review: the rounds make_batches() will really make, plus the extra passes."""
+    n = rounds = 0
+    for p in paths:
+        if p.is_dir():
+            files = review_files(p, {})
+            n += len(files)
+            rounds += len(make_batches(p, files, max_files, max_kb))
+    return n, (rounds + EXTRA_ROUNDS if rounds else 0)
+
+
+def cost_hint(paths, max_files=40, max_kb=250):
+    n, rounds = cost_estimate(paths, max_files, max_kb)
     if not n:
         return ""
-    rounds = -(-n // per_round)
-    return (f"  First AI review here: {n} files, about {rounds} round(s), roughly ${0.3 * rounds:.2f}-{0.5 * rounds:.2f} "
-            "plus the second check and compliance. Repeat scans read only what changed.")
+    return (f"  First AI review here: {n} files in {rounds} round(s) (with the profile, compliance and second check), "
+            f"roughly ${ROUND_COST[0] * rounds:.2f}-{ROUND_COST[1] * rounds:.2f}. Repeat scans read only what changed.")
+
+
+def confirm_cost(paths, max_files=40, max_kb=250):
+    """True unless the estimate is high and the person does not type "yes"."""
+    n, rounds = cost_estimate(paths, max_files, max_kb)
+    tty = tty_in()
+    if not tty or ROUND_COST[1] * rounds <= HIGH_COST:
+        return True
+    print(f"\nThis first review may cost up to ${ROUND_COST[1] * rounds:.2f} ({n} files). Type yes to run it, "
+          "anything else runs the free scanners only: ", end="", file=sys.stderr, flush=True)
+    return tty.readline().strip().lower() == "yes"
 
 
 def choose_mode(argv, hint=""):
@@ -1000,26 +1025,34 @@ def final_summary(repo, out, cfg, merged):
     return (e.get("executive") if isinstance(e, dict) else None), t, c
 
 
-def ask_profile(repo, profile, path):
-    """Ask on a terminal about what the repo did not settle, once: the answers are saved and not asked again."""
-    saved = load_json(path, {}) if path else {}
-    todo = [(k, text) for k, text in business.questions(profile) if k not in saved]
-    tty = tty_in() if todo else None
-    if not tty:
-        return saved
-    print(f"\nA few questions about {repo.name}, to choose the compliance rules (Enter = skip, not asked again)", file=sys.stderr)
-    for k, text in todo:
-        print(f"{text} ", end="", file=sys.stderr, flush=True)
-        saved[k] = business.answer(k, tty.readline())  # None = skipped; kept so it is not asked again
-    if path:
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(json.dumps(saved, indent=1))
-    return saved
+def answers_file(repo):
+    return HERE / "history" / f"{hashlib.sha256(str(repo).encode()).hexdigest()[:16]}.cache.answers.json"
 
 
 def project_inputs(repo):
     """The optional project file, for CI: industry, countries, users, payments, live and so on."""
     return business.inputs(load_json(repo / business.PROJECT_FILE, {}))
+
+
+def ask_answers(repos):
+    """Before anything is scanned: a few short questions about what the project file and earlier answers do not
+    settle. Asked once per project (an empty answer is kept, so it is not asked again), only on a terminal."""
+    tty = tty_in()
+    if not tty:
+        return
+    for repo in repos:
+        path = answers_file(repo)
+        saved = load_json(path, {})
+        profile = business.build({}, [(business.PROJECT_FILE, project_inputs(repo)), ("your answer", saved)])
+        todo = [(k, text) for k, text in business.questions(profile) if k not in saved]
+        if not todo:
+            continue
+        print(f"\nA few questions about {repo.name}, to choose the compliance rules (Enter = skip, not asked again)", file=sys.stderr)
+        for k, text in todo:
+            print(f"{text} ", end="", file=sys.stderr, flush=True)
+            saved[k] = business.answer(k, tty.readline())
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(saved, indent=1))
 
 
 def business_profile(repo, out, cfg, cache, answers_path):
@@ -1041,7 +1074,7 @@ def business_profile(repo, out, cfg, cache, answers_path):
             old = {"raw": old.get("raw", {})}  # no "made": tried again next time
     sources = [(business.PROJECT_FILE, given)]
     profile = business.build(old.get("raw"), sources)
-    answers = ask_profile(repo, profile, answers_path)
+    answers = load_json(answers_path, {}) if answers_path else {}
     profile = business.build(old.get("raw"), sources + [("your answer", answers)])
     return profile, old, tokens, cost
 
@@ -1175,8 +1208,12 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
     # the whole repo, not only this run's files: a fix or another branch must not show the old evidence
     code = "" if "compliance" not in FOCUS else hashlib.sha256("".join(
         [reviewer() + business.key(profile) + "\n"] + [f"{f}:{file_hash(repo / f)}\n" for f in review_files(repo, {})]).encode()).hexdigest()[:16]
-    if "compliance" in FOCUS and old and old.get("code") == code and not cfg.get("fresh") and days_since(old.get("assessed")) < cfg.get("compliance_every_days", 30):
-        merged["compliance"] = old
+    young = old and not cfg.get("fresh") and days_since(old.get("assessed")) < cfg.get("compliance_every_days", 30)
+    # compliance_on_diff = false: a small incremental scan keeps the last assessment until a full scan or its age limit
+    carried = bool(young and old.get("code") != code and not cfg.get("compliance_on_diff", True)
+                   and cfg.get("mode") == "diff" and old.get("key") == business.key(profile))
+    if "compliance" in FOCUS and young and (old.get("code") == code or carried):
+        merged["compliance"] = {**old, "outdated": True} if carried else old
         (out / "review.json").write_text(json.dumps(merged, indent=1))
         say(f"AI review: compliance assessment of {old['assessed'][:10]} reused (--full assesses again)")
     elif "compliance" in FOCUS:
@@ -1186,7 +1223,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
             got, t, c = compliance_pass(repo, out, cfg, profile)
         tokens, cost = tokens + t, cost + c
         if got:
-            merged["compliance"] = {**got, "assessed": today.isoformat(timespec="seconds"), "code": code}
+            merged["compliance"] = {**got, "assessed": today.isoformat(timespec="seconds"), "code": code, "key": business.key(profile)}
             (out / "review.json").write_text(json.dumps(merged, indent=1))
     if cache_path:
         cache_path.parent.mkdir(exist_ok=True)
@@ -1237,6 +1274,7 @@ def report_names(repos):
 
 
 def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="", cache=None, name=None):
+    cfg = {**cfg, "mode": mode}
     out = day_dir / (name or repo.name)
     out.mkdir(parents=True, exist_ok=True)
     say(f"scanning {repo.name} ({mode}); the first run installs scanners and can take a few minutes")
@@ -1265,7 +1303,7 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="
     else:
         say(f"AI review of {len(files)} source files, about 2-10 minutes per pass (use --no-ai to skip)")
         review, left = ai_review(repo, out, cfg, files, stacks, cache,
-                                 cache.with_suffix(".answers.json") if cache else None)
+                                 answers_file(repo) if cache else None)
     if review == "ok":  # what the review covered, so the report never shows an area as checked when it was not
         record_ai_run(out, left)
     history = history or history_file(repo, None, {})
@@ -1293,7 +1331,7 @@ def main():
            "review_timeout_sec": 1500, "ai_review": True, "review_batch_files": 40, "review_max_passes": 0,
            "review_parallel": "auto", "review_parallel_max": 8, "review_retry_backoff_sec": 20,
            "review_second_check": True, "full_scan_every_days": 30, "branch": "current",
-           "review_batch_kb": 250, "review_effort": "medium", "compliance_every_days": 30, "profile_every_days": 30, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
+           "review_batch_kb": 250, "review_effort": "medium", "compliance_every_days": 30, "profile_every_days": 30, "compliance_on_diff": True, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
     global EFFORT
     EFFORT = cfg["review_effort"]
     paths = parse_paths(sys.argv[1:])
@@ -1302,7 +1340,11 @@ def main():
         cfg["ai_review"] = False
     global MODEL, TYPES, FOCUS, ASK
     asking = tty_in() and not {"--no-ai", "--types", "--focus"} & set(sys.argv)
-    mode = choose_mode(sys.argv, cost_hint([Path(a).expanduser().resolve() for a in paths]) if asking else "")
+    targets = [Path(a).expanduser().resolve() for a in paths]
+    sizes = (cfg["review_batch_files"], cfg["review_batch_kb"])
+    mode = choose_mode(sys.argv, cost_hint(targets, *sizes) if asking else "")
+    if mode in (2, 3) and not confirm_cost(targets, *sizes):
+        mode = 1
     ASK = mode is not None
     if mode == 1:
         cfg["ai_review"] = False
@@ -1326,6 +1368,8 @@ def main():
     if not TYPES:
         die("nothing selected: pick at least one scanner or one AI area")
     cfg["ai_review"] = bool(FOCUS)
+    if FOCUS and tty_in() and not {"--no-ai", "--types", "--focus", "--model", "--speed"} & set(sys.argv):
+        ask_answers(targets)
     problems, blocking, manual = [], [], 0  # for --fail-on
     if FOCUS:
         ok, why = claude_available()
@@ -1366,7 +1410,7 @@ def main():
 
     def judge(name, history):
         nonlocal manual
-        got = gate(history, fail_on)
+        got = gate(history, fail_on, "--strict" in sys.argv)
         if got is None:
             problems.append(f"{name}: no findings history to judge from; run with --full")
         else:
@@ -1481,7 +1525,7 @@ def main():
         summary, cross, note = combine(explicit, reports, state, day_dir, cfg)
         say(f"combined summary: {summary}")
         if fail_on:
-            blocking.extend(("between repositories", c) for c in cross or () if c["status"] == "confirmed" and c["kind"] == "security"
+            blocking.extend(("between repositories", c) for c in cross or () if c["status"] in (("confirmed", "suspicion") if "--strict" in sys.argv else ("confirmed",)) and c["kind"] == "security"
                             and c["severity"] in (("critical",) if fail_on == "critical" else ("critical", "high")))
             if cross is None:
                 problems.append(f"the checks between repositories did not run: {note}")
@@ -1539,7 +1583,8 @@ def verdict(level, blocking, manual, problems):
     for p in problems:
         say(f"fail-on: not fully checked: {p}")
     if manual:
-        say(f"fail-on: {manual} {want} finding(s) need a manual test and do not fail the build; see the report")
+        say(f"fail-on: {manual} {want} finding(s) need a manual test and do not fail the build; see the report "
+            "(--strict makes them fail it)")
     code = 1 if blocking else 2 if problems else 0
     say(f"fail-on {level}: " + (f"FAILED, {len(blocking)} open {want} finding(s)" if code == 1
                                 else "FAILED, the scan could not check everything" if code == 2
@@ -1914,6 +1959,22 @@ def selftest():
         assert not ok and "rc=1" in why, why
     finally:
         claude_pass, shutil.which = real, real_which
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        for i in range(120):  # 120 files of 20 KB: the 250 KB limit makes 13 rounds, not the 3 that 40 a round would
+            (t / f"f{i}.js").write_text("".join(f"const v{i}_{j} = {j};\n" for j in range(1000)))
+        subprocess.run(["git", "-C", str(t), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(t), "add", "-A"], check=True)
+        n, rounds = cost_estimate([t])
+        real = len(make_batches(t, review_files(t, {}), 40, 250))
+        assert n == 120 and rounds == real + EXTRA_ROUNDS and real > 3, (n, rounds, real)  # the old 40-a-round count said 3
+        assert f"{real + EXTRA_ROUNDS} round" in cost_hint([t]) and "$" in cost_hint([t])
+    held = {"findings": {"a": {"severity": "high", "status": "suspicion"}, "b": {"severity": "high", "status": "confirmed"}}}
+    with tempfile.TemporaryDirectory() as t:
+        (Path(t) / "h.json").write_text(json.dumps(held))
+        assert len(gate(Path(t) / "h.json", "high")[0]) == 1 and gate(Path(t) / "h.json", "high")[1] == 1
+        assert len(gate(Path(t) / "h.json", "high", True)[0]) == 2 and gate(Path(t) / "h.json", "high", True)[1] == 0
+    assert "--strict" in BARE_FLAGS
     was = {"sha": "s", "branch": "main", "failed": [], "dirty": False}
     on = lambda name: {"name": name}
     assert usable_state(None, was, on("origin/main"), True) == was and usable_state(None, was, on("feature"), False) == {}

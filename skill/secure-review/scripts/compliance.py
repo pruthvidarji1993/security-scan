@@ -69,7 +69,8 @@ PACKS = {
                   ("COPPA1", "Parental consent", "verifiable parental consent before collecting data from children under 13"),
                   ("COPPA2", "Children's data", "no behavioural advertising; limited collection and retention")),
     "eu-ai": pack("EU AI Act", "Secondary source (artificialintelligenceact.eu): banned practices apply since 2 Feb 2025, most other "
-                  "rules since 2 Aug 2026, listed high-risk uses from 2 Dec 2027.",
+                  "rules since 2 Aug 2026, listed high-risk uses from 2 Dec 2027. A later amendment (Regulation (EU) 2026/1744) was "
+                  "reported to us but not read, so these dates may have moved.",
                   ("AI1", "Telling people about AI", "users are told when they talk to AI; AI-made content is marked"),
                   ("AI2", "Risk level of the AI use", "uses such as hiring, credit, education or health scoring may be high-risk"),
                   ("AI3", "Human oversight and logs", "people can review and override decisions; AI actions are logged")),

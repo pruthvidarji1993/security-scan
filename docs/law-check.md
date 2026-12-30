@@ -12,7 +12,7 @@ When you confirm a row, change `basis` for that rule in `skill/secure-review/scr
 | India DPDP | Child is under 18; most company duties start 13 May 2027 | Unofficial (PRS bill summary; Wikipedia) | meity.gov.in, DPDP Rules 2025 gazette |
 | India CERT-In | Report in 6 hours; keep logs 180 days in India | Unofficial (law firm note) | cert-in.org.in, Directions of 28 April 2022 |
 | PCI DSS | Version 4.0.1 | Official (pcisecuritystandards.org) | - |
-| EU AI Act | Banned uses from 2 Feb 2025; most rules from 2 Aug 2026; listed high-risk uses from 2 Dec 2027 | Unofficial (artificialintelligenceact.eu); whether a later amendment was published was not read | eur-lex.europa.eu |
+| EU AI Act | Banned uses from 2 Feb 2025; most rules from 2 Aug 2026; listed high-risk uses from 2 Dec 2027 | Unofficial (artificialintelligenceact.eu); a reviewer reports a later amendment, Regulation (EU) 2026/1744, and says 2 Dec 2027 is correct; we could not read EUR-Lex (connection reset, twice on 2026-12-30), so the dates may have moved | eur-lex.europa.eu |
 | Accessibility | WCAG 2.2 (official, w3.org); EU Accessibility Act applies since 28 June 2025 | Unofficial for the EU date (Wikipedia) | eur-lex.europa.eu, Directive 2019/882 |
 | HIPAA | Tell affected people within 60 days of finding a breach | Unofficial copy of 45 CFR 164.404 (Cornell LII) | ecfr.gov |
 | COPPA | Children under 13; no date stated | Not read | ftc.gov |

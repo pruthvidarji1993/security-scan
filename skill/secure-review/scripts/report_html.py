@@ -294,7 +294,8 @@ def compliance_section(review, did, e):
                 f"<tbody>{body}</tbody></table></div>") if body else ""
 
     assessed = (review.get("compliance") or {}).get("assessed")
-    out = (f"<p><strong>Result: {e(head)}.</strong>{e(f' Assessed on {str(assessed)[:10]}.') if assessed else ''}</p>"
+    late = " The code has changed since then; the next full scan assesses it again." if (review.get("compliance") or {}).get("outdated") else ""
+    out = (f"<p><strong>Result: {e(head)}.</strong>{e(f' Assessed on {str(assessed)[:10]}.') if assessed else ''}{e(late)}</p>"
            "<p>The rules below were chosen from what the project shows, its project file and your answers. "
            "<strong>Applies</strong>: the fact behind it is stated. <strong>Likely</strong>: it is inferred from the code. "
            "<strong>Please confirm</strong>: not enough is known.</p>"

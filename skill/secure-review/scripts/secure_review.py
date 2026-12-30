@@ -1460,6 +1460,10 @@ GENERIC_WORDS = {"password", "passwd", "pass", "secret", "token", "key", "apikey
 SECRET_HINT = re.compile(r"secret|password|passwd|credential|api.?key|private.?key|hard.?code|B10[567]", re.I)
 
 
+# A media type or an encoding name on the same line is text of the code, not a secret
+_FORMAT_WORD = re.compile(r"(?i)^(?:(?:application|text|image|audio|video|font|multipart)/[\w.+\-]+|utf-?8|ascii|bearer|basic)$")
+
+
 def not_in_names(secrets, names):
     """Drop values that are part of a project or branch name: it is printed anyway, and blanking it breaks links."""
     return {s for s in secrets if not any(s.lower() in str(n).lower() for n in names if n)}
@@ -1480,7 +1484,7 @@ def secret_literals(root, findings):
         # routes, paths and prose, so the report stays readable.
         line = re.sub(r"""\[\s*["'][^"']*["']\s*\]|["'][^"']*["']\s*(?:=>|:(?!:))""", "", line)
         values |= {v for v in re.findall(r"""["'`]([^"'`\s]{3,})["'`]""", line)
-                   if not v.startswith(("/", ".", "http")) and v.lower() not in GENERIC_WORDS}
+                   if not v.startswith(("/", ".", "http")) and v.lower() not in GENERIC_WORDS and not _FORMAT_WORD.match(v)}
     return values
 
 
@@ -2151,6 +2155,8 @@ def cmd_selftest(_):
     assert _fmt_date("2026-12-30") == "30/12/2026" and _fmt_date("2026-12-30T13:05") == "30/12/2026 01:05 PM"
     assert secret_literals_for("VALUES('a@b.test','admin123','admin')") >= {"admin123"}
     assert "admin" not in secret_literals_for("password = 'admin'")
+    assert secret_literals_for('{"Content-Type": "application/json", "key": "hunter2pass"}') == {"hunter2pass"}
+    assert redact("sends application/json", secret_literals_for("k = 'hunter2pass'; t = 'text/html'")) == "sends application/json"
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"

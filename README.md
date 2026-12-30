@@ -122,7 +122,8 @@ added, edited or committed.
 **4. Answer the short questions** (see [Choosing what to scan](#choosing-what-to-scan)): how to run
 (with or without Claude), which scanners, which areas Claude should review, and which model.
 **Pressing Enter on every question now runs the scanners and the full Claude review, which uses tokens.** The
-first question shows a cost estimate; choose 1 for the free scanners only.
+first question shows a cost estimate from the rounds it will really make; when that can pass $5 you must type `yes`,
+anything else runs the free scanners only.
 
 ## Choosing what to scan
 
@@ -143,6 +144,10 @@ with **All** and **Skip (none)**; `n` also means none.
 
 If you pass `--no-ai`, `--types`, `--focus`, `--model` or `--speed`, the question(s) they answer are not
 asked, and question 1 (run mode) is skipped too once `--no-ai`, `--types` or `--focus` is given.
+
+After these questions, up to four short questions about the business (countries, industry, payments, live) are asked
+once per project, before anything is scanned, so you can walk away afterwards. They are not asked when any of those
+options is given, when there is no terminal, or when `.security-scan.json` already answers them.
 
 Login, permission and data-leak problems are found only by the Claude review, not by the scanners.
 Fewer areas means a shorter, cheaper review, but problems outside those areas are not looked for.
@@ -166,6 +171,7 @@ Add these after the command (or after the path). Any option skips the question i
 | `--no-open` | Do not open the report in the browser |
 | `--combine` | With two or more paths: one summary page over them, plus checks between them |
 | `--fail-on critical\|high` | Exit with an error when open findings at that level remain (see CI) |
+| `--strict` | With `--fail-on`: findings that need a manual test also fail the build |
 
 Example: `--types sast,secrets --focus authz,keys --model sonnet` asks nothing and runs two
 scanners plus a Claude review of authorization and key management.
@@ -201,7 +207,7 @@ Without `--fail-on` the step passes even when findings exist. To fail the build,
 | `2` | The scan could not check everything: a scan, scanner or AI review failed, files were left unread, or an option was wrong |
 
 - Open findings include ones carried from earlier scans, security and compliance, not code quality.
-- Scanner results that nobody checked (`--no-ai`) count. Findings marked "Needs manual test" are printed but do not fail the build.
+- Scanner results that nobody checked (`--no-ai`) count. Findings marked "Needs manual test" are printed but do not fail the build; add `--strict` to make them fail it.
 - A scan starts in full again after one where a scanner failed or uncommitted changes were read, and on another branch.
 - A pass covers only the scanners and AI areas you selected. A skipped scanner (for example no lockfile) does not
   fail the build; the report lists it.
@@ -283,7 +289,10 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
   roughly 2-10 minutes and costs about $0.30-0.50.
 - When there are Critical or High findings, a second check reads them again: one extra round for every 10 findings.
   Set `review_second_check` to `false` to turn it off.
-- A first scan of a large project can cost about $1.50-2.50. Repeat scans usually take one round.
+- The cost of a first scan is the number of rounds times that. The estimate shown before the scan counts the rounds
+  from the real file sizes (a round also stops at 250 KB), plus about three more for the business profile, compliance
+  and second check. A backend with 1,400 files comes to about 40 rounds, roughly $12-20. Repeat scans usually take
+  one round.
 - If only non-code files changed (README, lockfile), Claude is not used.
 - The total AI tokens, cost and wall-clock time are printed after every round and at the end of the
   run. Use `--no-ai`, or answer `n` to question 2, to spend nothing.
@@ -353,6 +362,7 @@ Then edit [`config.json`](config.json):
 | `review_batch_kb` | Most code per round (default 250) |
 | `review_effort` | Claude effort per round: `low`, `medium` (default), `high`; `""` = your own setting |
 | `compliance_every_days` | Longest a compliance assessment of unchanged code is reused (default 30). `0` = every run |
+| `compliance_on_diff` | `true` (default): a changed source file means a new compliance assessment. `false`: small incremental scans keep the last assessment (the report says the code changed) until a full scan or `compliance_every_days` |
 | `profile_every_days` | Longest the business profile is reused (default 30) |
 | `branch` | `current` (default, your checkout), `latest` (the branch with the newest commit), or a branch name |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
