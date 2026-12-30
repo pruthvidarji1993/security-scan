@@ -31,10 +31,10 @@ def pack(name, basis, *checks, privacy=False):
 
 
 PACKS = {
-    "gdpr": pack("GDPR / UK GDPR", "Article numbers only; the official text was not re-read for this version.",
+    "gdpr": pack("GDPR / UK GDPR", "Article subjects, the age limit for children and the 72-hour breach deadline read on gdpr-info.eu, an unofficial copy of the text.",
                  ("GDPR1", "Special category data (Art. 9)", "health, biometric, religion and similar data: explicit consent and extra protection"),
-                 ("GDPR2", "Children (Art. 8)", "age gate or parental consent when children can use it"),
-                 ("GDPR3", "Breach notification (Art. 33)", "something that would let the team notice and report a breach"), privacy=True),
+                 ("GDPR2", "Children (Art. 8)", "parental consent for online services offered to children under 16 (a country may lower this to 13)"),
+                 ("GDPR3", "Breach notification (Art. 33)", "something that would let the team notice a breach and report it within 72 hours"), privacy=True),
     "dpdp": pack("India DPDP Act 2023 and Rules 2025",
                  "Secondary source (Wikipedia): most duties of companies appear to start on 13 May 2027. A child is anyone under 18.",
                  ("DPDP1", "Children under 18", "verifiable parental consent; no tracking or targeted advertising aimed at children"),

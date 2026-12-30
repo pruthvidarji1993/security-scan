@@ -76,7 +76,7 @@ The **Compliance** review area chooses rules from those facts: GDPR, India DPDP 
 data protection, California, PCI DSS, HIPAA, COPPA, the EU AI Act and accessibility. Each rule shows **Applies**,
 **Likely** or **Please confirm**, the reason, what was seen in the code, the gap and linked findings, and what its
 dates rest on. Jordan, UAE and Saudi rules are basic checks only: their dates and deadlines were not verified.
-It is not legal advice or a certification.
+It is not legal advice or a certification. [What each date and limit rests on](docs/law-check.md).
 
 ## What gets scanned
 

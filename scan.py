@@ -336,10 +336,10 @@ SERVED = {"public", "static", "assets", "wwwroot", "www", "web"}  # libs/ in her
 BUNDLED_NAME = re.compile(r"\.(min|chunk|bundle)\.|[.-][0-9a-f]{8,}\.(m?js|css)(\.map)?$", re.I)
 # Tooling/build config and story/snapshot files: config for the build system, not application logic,
 # the same way across any stack (JS/TS/Python/etc. all carry this kind of file at the repo root or near it).
-# next.config is not in the list: it sets security headers, image hosts, source maps and allowed origins,
-# and references/nextjs.md asks the reviewer to check all of them.
+# next.config, nuxt.config and vite.config are not in the list: they set what ships to the browser (public keys,
+# `define`), security headers, proxies, source maps and allowed origins.
 WASTE_NAME_RX = re.compile(
-    r"(?i)^(webpack\.config|vite\.config|nuxt\.config|tailwind\.config|postcss\.config|"
+    r"(?i)^(webpack\.config|tailwind\.config|postcss\.config|"
     r"jest\.config|babel\.config|rollup\.config|metro\.config|karma\.conf|gulpfile|gruntfile|"
     r"eslint\.config|\.eslintrc|commitlint\.config|lint-staged\.config|prettier\.config|"
     r"vitest\.config|cypress\.config|playwright\.config|capacitor\.config|tsconfig|jsconfig|"
@@ -1647,6 +1647,9 @@ def selftest():
         for f in extra:
             (a / f).parent.mkdir(parents=True, exist_ok=True)
             (a / f).write_text("x " + f)
+        for f in ("nuxt.config.ts", "vite.config.js"):
+            (a / f).write_text(f)
+            assert review_files(a, {"changedFiles": [f]}) == [f], f
         got = review_files(a, {"changedFiles": extra + ["src/a.ts"]})
         assert got[0] == "src/a.ts" and sorted(got[1:]) == sorted(extra[:5]), got  # request code is read first
         (a / "src/dup1.ts").write_text("identical")
