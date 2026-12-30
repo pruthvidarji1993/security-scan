@@ -210,6 +210,58 @@ def score_verdict(score, crit, high):
     return "Fair. Plan the remaining fixes."
 
 
+GDPR_STATUS = {"pass": ("PASS", "Seen in code"), "fail": ("FAIL", "Gap"), "not-verified": ("PARTIAL", "Cannot tell from code"),
+               "not-applicable": ("", "Not applicable")}
+
+
+def gdpr_checks(gdpr):
+    """The AI's answer is untrusted in shape: keep only check rows that are objects."""
+    rows = gdpr.get("checks") if isinstance(gdpr, dict) else None
+    return [c for c in rows if isinstance(c, dict)] if isinstance(rows, list) else []
+
+
+def gdpr_status(gdpr):
+    """(headline, gaps). Never "compliant": reading code cannot establish that."""
+    checks = gdpr_checks(gdpr)
+    if not checks:
+        return "Not assessed (the GDPR review did not run in this scan)", 0
+    gaps = sum(c.get("status") == "fail" for c in checks)
+    unknown = sum(c.get("status") == "not-verified" for c in checks)
+    head = f"{gaps} gap(s) found" if gaps else "no gaps visible in the code"
+    if unknown:
+        head += f", {unknown} check(s) cannot be judged from code"
+    return head, gaps
+
+
+def gdpr_section(gdpr, e):
+    head, _ = gdpr_status(gdpr)
+    if not gdpr_checks(gdpr):
+        return f"<p class='empty'>{e(head)}.</p>"
+    lst = lambda v: [x for x in v if x] if isinstance(v, list) else []
+    regions = "; ".join(f"{r.get('name')} ({r.get('evidence', '')})" if isinstance(r, dict) else str(r)
+                        for r in lst(gdpr.get("regions")))
+    applies = {"yes": "Yes", "likely": "Likely", "no": "No sign that it applies"}.get(gdpr.get("applies"), "Unknown from the code")
+    other = ", ".join(str(x) for x in lst(gdpr.get("other_laws")))
+    facts = [("Business", gdpr.get("business") or "Not identified"), ("Regions served", regions or "Not identified"),
+             ("Does GDPR apply?", f"{applies}. {gdpr.get('why', '')}".strip()),
+             ("Personal data handled", ", ".join(str(x) for x in lst(gdpr.get("personal_data"))) or "None found")]
+    if other:
+        facts.append(("Other privacy laws that may apply", other))
+    rows = ""
+    for c in gdpr_checks(gdpr):
+        cls, label = GDPR_STATUS.get(c.get("status"), ("PARTIAL", "Cannot tell from code"))
+        rows += (f"<tr><td>{e(c.get('id'))}</td><td>{e(c.get('title'))}<br><small class='kpi-note'>{e(c.get('article'))}</small></td>"
+                 f"<td class='st-{cls}'><strong>{label}</strong></td><td>{e(c.get('evidence'))}</td><td>{e(c.get('fix'))}</td></tr>")
+    when = f" Assessed on {str(gdpr['assessed'])[:10]}." if gdpr.get("assessed") else ""
+    return (f"<p><strong>Result: {e(head)}.</strong>{e(when)}</p>"
+            "<div class='table-wrap'><table class='data-table'><tbody>"
+            + "".join(f"<tr><th scope='row'>{a}</th><td>{e(b)}</td></tr>" for a, b in facts) + "</tbody></table></div>"
+            "<div class='table-wrap'><table class='data-table'><thead><tr><th scope='col'>ID</th><th scope='col'>Requirement</th>"
+            f"<th scope='col'>Result</th><th scope='col'>Evidence</th><th scope='col'>What to do</th></tr></thead><tbody>{rows}</tbody></table></div>"
+            "<p class='kpi-note'>Based on reading the code only. This is not legal advice and not a certification of compliance: "
+            "contracts, processes and policies outside the repository were not seen.</p>")
+
+
 def render(sr, scan, review, findings, fixed=None, scan_number=1):
     e = lambda s: html.escape(str(s if s is not None else ""))
     meta, summary = scan["meta"], review.get("summary", {})
@@ -346,6 +398,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
          "<li><strong>PCI DSS</strong>: applies if the product takes card payments. Sending cards straight to the payment provider keeps the scope small.</li>")
     sections.append(("context", "Risk and legal context", f"""<p>The same flaw is worse in some systems than in others. This section says which data the findings put at risk.</p>
 {ctx_html}<h3>Rules that may apply</h3><p>This is not legal advice. Please check these points with a lawyer.</p><ul>{rules_html}</ul>"""))
+
+    sections.append(("gdpr", "GDPR compliance", gdpr_section(review.get("gdpr"), e)))
 
     # Scope and method
     tool_rows = "".join(

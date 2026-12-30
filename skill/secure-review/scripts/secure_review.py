@@ -1029,7 +1029,7 @@ def cmd_scan(a):
     out = Path(a.out).resolve() if a.out else root / ".secure-review" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    is_git = run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root)[0] == 0
+    is_git = run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=root)[0] == 0  # no commits = plain folder
     if is_git:
         exclude_output(root)
     mode, base, changed, notes = a.mode, a.base, None, []
@@ -1131,7 +1131,7 @@ def cmd_scan(a):
     found.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["file"] or "", f["line"] or 0))
     for n, f in enumerate(found, 1):
         f["id"] = f"F{n:03d}"
-    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root)[1].strip() if is_git else ""
+    branch = a.branch_name or (run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root)[1].strip() if is_git else "")
     commit = run(["git", "rev-parse", "--short", "HEAD"], cwd=root)[1].strip() if is_git else ""
     meta = {"project": root.name, "root": str(root), "branch": branch, "commit": commit, "date": datetime.datetime.now().isoformat(timespec="minutes"),
             "mode": mode, "base": base,
@@ -1385,7 +1385,7 @@ def recheck_test(scan, review):
     import history
     meta, root = scan["meta"], Path(scan["meta"]["root"])
     mode, changed = meta["mode"], meta.get("changedFiles")
-    focus, _ = ai_run(meta, review)
+    focus, unread = ai_run(meta, review)
     read = set(review.get("reviewed") or [])
 
     def tool_ran(rec):
@@ -1412,9 +1412,11 @@ def recheck_test(scan, review):
             return mode == "full" and tool_ran(rec)
         if file and root.is_dir() and not (root / file).exists():
             # The code is gone, if it was ever there: an anchor proves that the review pointed to a real line.
-            return rec.get("source") != "ai" or bool(rec.get("anchor")) or (mode == "full" and focus == _ALL)
+            return rec.get("source") != "ai" or bool(rec.get("anchor")) or (mode == "full" and focus >= _ALL)
         if rec.get("source") == "ai":
-            return focus == _ALL and file in read
+            if not file:  # about the project as a whole: only a complete review of all of it can tell
+                return mode == "full" and focus >= _ALL and not unread
+            return focus >= _ALL and file in read
         return history.covered(file, mode, changed) and tool_ran(rec)
 
     return rechecked
@@ -1497,6 +1499,7 @@ def cmd_report(a):
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
+    print(f"GDPR: {report_html.gdpr_status(review.get('gdpr'))[0]}")
     for g in coverage_gaps(scan["meta"], review):
         print(f"WARNING: {g}")
     for f in shown[:60]:
@@ -1773,6 +1776,11 @@ def cmd_selftest(_):
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])
+    gd = {"business": "Online pharmacy", "applies": "yes", "regions": [{"name": "EU", "evidence": "de.json"}],
+          "personal_data": ["<email>"], "checks": [{"id": "G1", "status": "fail", "title": "Consent", "evidence": "a.js:1"}, "junk"]}
+    page = render(scan, {"gdpr": gd}, [])
+    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "GDPR compliance" in page
+    assert "Not assessed" in render(scan, {}, []) and "no gaps visible" in render(scan, {"gdpr": {"checks": [{"status": "pass"}]}}, [])
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
     assert "route inventory" in render(srv, {"summary": {}}, []) and "route inventory" not in render(srv, {"routes": [{"method": "GET", "path": "/", "auth": "none"}]}, [])
     assert not coverage_gaps({**srv["meta"], "mode": "deps"}, {"summary": {}})
@@ -1907,6 +1915,11 @@ def cmd_selftest(_):
         assert again({**ai, "file": "deleted.ts", "anchor": "abc"}, []) and again({**sast, "file": "deleted.ts"}, [])
         assert not again({**ai, "file": "never-existed.ts"}, []) and again({**ai, "file": "never-existed.ts"}, [], read)
         assert not again({**leak, "file": "deleted.ts"}, [])
+        wide = {**ai, "file": None}  # no file: Fixed only after a complete review of the whole project
+        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}) and not again(wide, [])
+        assert not again(wide, [], read, mode="diff", changedFiles=["src/o.ts"])
+        assert not again(wide, [], read, ai={"focus": ["data"]}) and not again(wide, [], read, ai={"unread": 3})
+        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}), "an extra area does not make a review narrower"
         wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
         assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
         assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])
@@ -1964,6 +1977,7 @@ def main():
     s.add_argument("--base")
     s.add_argument("--types", help="comma list of sast,sca,secrets to run (default: all three; empty = none)")
     s.add_argument("--out")
+    s.add_argument("--branch-name", help="branch shown in the report (scan.py checks out a detached copy)")
     s.add_argument("--changed-from", help="file listing the changed paths, one per line (instead of git diff)")
     r = sub.add_parser("report")
     r.add_argument("--dir", required=True)
