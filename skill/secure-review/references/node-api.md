@@ -32,6 +32,16 @@
 - Session cookies without `httpOnly`, `secure`, `sameSite`; default session
   secrets.
 
+## NestJS
+
+- Global `ValidationPipe` missing, or without `whitelist: true` and `forbidNonWhitelisted`; DTOs with no
+  class-validator decorators (then `whitelist` strips or allows nothing useful).
+- Guard order: a roles guard that runs before the authentication guard, or returns `true` when no role is set.
+- `@Param`/`@Query` ids used without a pipe or ownership check; `@Body() body: any`.
+- `ClassSerializerInterceptor` missing while entities with password or token fields are returned.
+- `ThrottlerModule` configured but `ThrottlerGuard` not applied; Swagger served in production.
+- Exception filters that send the raw error to the client.
+
 ## Hardening (A05)
 
 - No `helmet` (or equivalent headers); `x-powered-by` left on.

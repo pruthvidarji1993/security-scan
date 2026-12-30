@@ -130,6 +130,12 @@ def detect(root):
                 stacks.add("node-api")
             if "react-native" in deps:
                 stacks.add("react-native")
+            if "nuxt" in deps:
+                stacks |= {"nuxt", "vue"}
+            elif "vue" in deps:
+                stacks.add("vue")
+            if "@angular/core" in deps:
+                stacks.add("angular")
         py_files = [f for f in files if f in {"pyproject.toml", "Pipfile", "setup.py", "setup.cfg"}
                     or (f.startswith("requirements") and f.endswith(".txt"))]
         if py_files:
@@ -350,6 +356,8 @@ TOOL_DESC = {
                  "privileged containers, containers running as root, dangerous Linux capabilities, open security "
                  "groups, public storage and unencrypted data.",
     "python-tools": "Installs the Python-based scanners the first time they are needed.",
+    "version-support": "Compares framework versions (Next.js, Node.js, Angular, Vue, Nuxt, NestJS, Django, Laravel, PHP) with their end-of-support dates.",
+    "code-health": "Looks for very large source files and a project with no tests.",
 }
 
 
@@ -383,6 +391,8 @@ SKIP_IMPACT = {
     "flutter-checks": "Flutter insecure storage, disabled TLS checks and weak crypto are not checked.",
     "native-config-checks": "Android manifest, network config, Info.plist and signing settings are not checked.",
     "mobile-resilience": "Root / jailbreak / tamper detection (OWASP Mobile M7) is not checked.",
+    "version-support": "Whether the frameworks still get security fixes is not checked.",
+    "code-health": "Very large files and missing tests are not checked.",
     "iac-checks": "Dockerfile, docker-compose and Terraform misconfigurations (privileged containers, "
                   "open security groups, public storage) are not checked.",
 }
@@ -524,6 +534,28 @@ def rel_path(f, root):
 
 
 # ---- scanner runs ---------------------------------------------------------
+
+def scan_health(root, projects, tools):
+    """Framework end of support (security) and basic code health (quality)."""
+    import health
+    rows, ended = health.support(root, projects)
+    code, out, _ = run(["git", "ls-files"], cwd=root)
+    files = out.splitlines() if code == 0 and out.strip() else []
+    if not files:  # no git: walk the folder
+        for d, dirs, names in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
+            files += [rel_path(Path(d, f), root) for f in names]
+    files = [f for f in files if not SKIP_DIRS & set(Path(f).parts[:-1])]
+    old = (datetime.date.today() - health.CHECKED_ON).days > 365
+    tools.append(tool("version-support", ".", "ran", f"{len(rows)} framework version(s); dates as of {health.CHECKED_ON}"
+                      + (" (over a year old: update the tool)" if old else ""), len(ended), support=rows))
+    found = [finding("version-support", x["rule"], x["severity"], x["title"], x["file"], None, x["detail"], x["fix"], "A06")
+             for x in ended]
+    quality = health.code_health(root, files)
+    tools.append(tool("code-health", ".", "ran", "file size and presence of tests", len(quality)))
+    return found + [finding("code-health", x["rule"], x["severity"], x["title"], x["file"], None, x["detail"], x["fix"],
+                            category="quality") for x in quality]
+
 
 def guarded(name, proj, tools, fn, *args):
     """Run one scanner; an unexpected crash becomes a 'failed' row so the other tools still run."""
@@ -1082,6 +1114,8 @@ def cmd_scan(a):
     if "sast" in want and mode != "deps" and changed is None:
         for d in mobile_roots(projects):
             found += guarded("mobile-resilience", d, tools, scan_resilience, root, d, changed, tools)
+    if want & {"sast", "sca"} and mode != "deps":
+        found += guarded("version-support", ".", tools, scan_health, root, projects, tools)
     npm_locks = sorted({lf for p in projects if "node" in p["stacks"] and not (root / p["path"] / "node_modules").is_dir()
                         for lf in [node_lockfile(root, p["path"])] if lf})
     if (stacks & OSV_STACKS or npm_locks) and "sca" in want:
@@ -1178,7 +1212,7 @@ def merge(scan, review):
     return findings
 
 
-SERVER_STACKS = {"node-api", "next", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
+SERVER_STACKS = {"node-api", "next", "nuxt", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
 
 
 # AI review areas (scan.py --focus), with the names the report shows.
@@ -1912,6 +1946,23 @@ def cmd_selftest(_):
     assert "not legal advice" in page and "is compliant" not in page
     assert "Not assessed" in render(scan, {}, [])
     assert "no gaps visible" in render(scan, {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}]}}, [])
+    import health
+    assert health.version_of("Next.js", "^14.2.1") == "14" and health.version_of("Django", "==4.2.3") == "4.2"
+    assert health.version_of("Node.js", ">=18") is None and health.version_of("Next.js", "14 || 15") is None
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        (d / "package.json").write_text('{"dependencies":{"next":"^14.0.0","vue":"^3.4.0","@angular/core":"~20.0.0"},"engines":{"node":">=18"}}')
+        rows, ended = health.support(d, [{"path": "."}], datetime.date(2026, 11, 1))
+        got = {r["framework"]: r["status"] for r in rows}
+        assert got == {"Next.js": "ended", "Vue": "unknown", "Angular": "ending", "Node.js": "unknown"}, got
+        assert {e["rule"] for e in ended} == {"nextjs-14-ended", "angular-20-ending"}, ended
+        assert set(detect(d)[0]["stacks"]) >= {"next", "vue", "angular"}
+        for i in range(20):
+            (d / f"m{i}.js").write_text("x\n")
+        (d / "huge.js").write_text("x\n" * 1200)
+        names = [f"m{i}.js" for i in range(20)] + ["huge.js"]
+        assert [f["rule"] for f in health.code_health(d, names)] == ["very-large-files", "no-tests"]
+        assert [f["rule"] for f in health.code_health(d, names + ["tests/a.js"])] == ["very-large-files"]
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"

@@ -318,11 +318,16 @@ SRC_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".php", ".vue", 
            ".sh", ".bash", ".ps1", ".sql", ".astro", ".cls", ".trigger", ".asp", ".aspx", ".cfm",
            # templates: where XSS lives
            ".html", ".htm", ".erb", ".ejs", ".hbs", ".twig", ".jinja", ".j2", ".jsp", ".cshtml", ".razor"}
-NOT_REVIEWED = SKIP_DIRS | {"test", "tests", "__tests__", "spec", "e2e", "__mocks__", "fixtures", "migrations", "alembic", "scripts",
+NOT_REVIEWED = SKIP_DIRS | {"test", "tests", "__tests__", "spec", "e2e", "__mocks__", "fixtures",
                             "coverage", "out", "Pods", "bower_components", "third_party", "third-party",
                             # presentational/no-logic waste, same across every stack: never carries exploitable logic
                             "locales", "locale", "i18n", "lang", "langs", "translations", "stories", "storybook",
-                            "__snapshots__", "snapshots", "mocks", "mock", "seeds", "seed", "__generated__", "generated"}
+                            "__snapshots__", "snapshots", "mocks", "mock", "__generated__", "generated"}
+# read last: they matter (default passwords, unsafe deploy steps, destructive migrations) but less than request code
+LATE_DIRS = {"migrations", "alembic", "scripts", "seeds", "seed"}
+PIPELINE_RX = re.compile(r"(^|/)(Jenkinsfile[^/]*|\.gitlab-ci\.yml|bitbucket-pipelines\.yml|azure-pipelines\.yml|"
+                         r"\.circleci/config\.yml|\.github/workflows/[^/]+\.ya?ml|[^/]*Dockerfile[^/]*|(docker-)?compose[^/]*\.ya?ml|"
+                         r"[^/]+\.prisma)$")
 SERVED = {"public", "static", "assets", "wwwroot", "www", "web"}  # libs/ in here is downloaded JS; elsewhere it is app code (Nx)
 # Generated output is skipped by what the file looks like, not by folder: hand-written code lives in
 # public/, static/ and assets/ too (public/index.php, public/js/app.js).
@@ -361,6 +366,8 @@ MAX_FILE = 200_000  # bytes; bigger files are not sent to the AI, and the report
 def is_source(f):
     p = Path(f)
     dirs = set(p.parts[:-1])
+    if PIPELINE_RX.search(p.as_posix()):  # build and deploy files, database schema
+        return not NOT_REVIEWED & dirs
     return (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
             and not any(x in p.name for x in (".test.", ".spec.", ".d.ts", "_test."))
             and not WASTE_NAME_RX.search(p.name))
@@ -402,7 +409,8 @@ def review_files(repo, meta, pending=()):
     if unreadable:
         say(f"AI review: {len(unreadable)} file(s) could not be read and were skipped: "
             + ", ".join(unreadable[:5]) + (f" (+{len(unreadable) - 5} more)" if len(unreadable) > 5 else ""))
-    ordered = sorted(keep, key=lambda f: (not any(h in f.lower() for h in ENTRY_HINTS), f))
+    late = lambda f: bool(LATE_DIRS & set(Path(f).parts[:-1])) or bool(PIPELINE_RX.search(f))
+    ordered = sorted(keep, key=lambda f: (late(f), not any(h in f.lower() for h in ENTRY_HINTS), f))
     seen, deduped = set(), []
     for f in ordered:
         h = hashlib.sha256((repo / f).read_bytes()).hexdigest()
@@ -787,6 +795,7 @@ def claude_pass(repo, out, timeout, prompt):
 
 STACK_REFS = {  # SKILL.md's stack -> checklist table, for load_checklists
     "react": ["react.md"], "next": ["nextjs.md", "node-api.md"], "node-api": ["node-api.md"],
+    "vue": ["vue.md"], "nuxt": ["vue.md", "node-api.md"], "angular": ["angular.md"],
     "python": ["python.md"], "django": ["django.md"], "flask": ["flask.md"], "fastapi": ["fastapi.md"],
     "react-native": ["mobile-desktop.md"], "ios": ["mobile-desktop.md"], "flutter": ["flutter.md"],
     "android": ["android.md"], "jvm": ["jvm.md"], "php": ["php.md"],
@@ -794,11 +803,11 @@ STACK_REFS = {  # SKILL.md's stack -> checklist table, for load_checklists
 
 
 def load_checklists(stacks):
-    """general.md and database.md (always) plus the references matched to the detected stacks, inlined
+    """general.md, database.md, business-logic.md and quality.md (always) plus the references matched to the detected stacks, inlined
     into every pass's prompt instead of left for the model to Read each time: a stable prefix shared by
     every pass of every repo, so repeated runs can hit Anthropic's prompt cache instead of paying full
     price to re-read the same static checklists."""
-    names = ["general.md", "database.md"]
+    names = ["general.md", "database.md", "business-logic.md", "quality.md"]
     for s in stacks or ():
         for f in STACK_REFS.get(s, ()):
             if f not in names:
@@ -1549,6 +1558,13 @@ def selftest():
         got = review_files(a, {"changedFiles": None})
         assert got == ["app/main.rs", "libs/shared/auth.ts", "next.config.js", "public/app.js", "public/index.php",
                        "src/routes/orders.js", "src/a.ts", "static/x.py", "templates/x.html"], got
+        extra = ["migrations/001.sql", "db/seeds/user.js", ".github/workflows/ci.yml", "Jenkinsfile", "schema.prisma",
+                 "config/other.yml", "tests/Dockerfile"]
+        for f in extra:
+            (a / f).parent.mkdir(parents=True, exist_ok=True)
+            (a / f).write_text("x " + f)
+        got = review_files(a, {"changedFiles": extra + ["src/a.ts"]})
+        assert got[0] == "src/a.ts" and sorted(got[1:]) == sorted(extra[:5]), got  # request code is read first
         (a / "src/dup1.ts").write_text("identical")
         (a / "src/dup2.ts").write_text("identical")  # untracked: kept out of the "full mode" list above
         assert review_files(a, {"changedFiles": ["src/dup1.ts", "src/dup2.ts"]}) == ["src/dup1.ts"], \

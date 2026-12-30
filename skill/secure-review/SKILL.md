@@ -68,6 +68,10 @@ file):
 | Stack in `scan.json`                     | Checklist                        |
 | ---------------------------------------- | -------------------------------- |
 | always                                   | `references/general.md`          |
+| always                                   | `references/business-logic.md`   |
+| always                                   | `references/quality.md`          |
+| `vue`, `nuxt`                            | `references/vue.md`              |
+| `angular`                                | `references/angular.md`          |
 | the code imports an ORM or database client, runs SQL, or has models or migrations | `references/database.md` |
 | `react` (any React app, also loaded for Next.js) | `references/react.md` |
 | `next`                                   | `references/nextjs.md`           |

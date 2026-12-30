@@ -244,7 +244,8 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
 - A file that has not changed since it was last reviewed is not sent again, on any branch; its earlier findings
   are reused. If a shared auth or middleware file changes, everything is read again. A file is also read again when
   you pick another model or effort, and the periodic full scan (`full_scan_every_days`) reads everything.
-- A round holds at most 40 files and 250 KB of code.
+- A round holds at most 40 files and 250 KB of code. Migrations, seeds, scripts, CI files, Dockerfiles and the Prisma
+  schema are read too, after the application code, so a large project may cost more than before.
 - Rounds run at `medium` effort, whatever your own Claude setting is.
 - The compliance assessment is reused only while the source code is identical (and for at most 30 days); the report
   shows the date it was made.
@@ -272,6 +273,9 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
 | Java / Kotlin services | Injection, weak crypto, unsafe deserialization and XXE (semgrep with findsecbugs), vulnerable Maven libraries from `pom.xml`. Gradle projects need a `gradle.lockfile` (`./gradlew dependencies --write-locks`) |
 | Containers and infrastructure config (Docker, docker-compose, Terraform) | Containers that run as root or in privileged mode, dangerous Linux capabilities, unpinned (`:latest`) images, cloud security groups open to the internet, public storage, databases open to the public internet, unencrypted storage, hardcoded cloud credentials |
 | Mobile apps (OWASP Mobile Top 10) | For Flutter, React Native, Android and iOS projects the report adds an **OWASP Mobile Top 10 (2024)** table (M1-M10) next to the web Top 10, and tags each finding with its mobile category. Includes **rooted-device / jailbreak detection** (M7): the scan reports apps that have no root, jailbreak or tamper check, and Claude judges whether an existing check is real. Also covered: insecure storage, cleartext or user-CA network trust, debuggable builds, weak crypto, vulnerable libraries. Web-only projects do not get this table |
+| Framework support | Next.js, Node.js, Angular, Vue, Nuxt, NestJS, Django, Laravel and PHP versions past or near end of support. Only versions written as one release line (`14.x`, `^14.2`, `==4.2`) are judged |
+| Code health | Very large files and no tests. Reported as quality findings, not part of the security score. Project linters are not run, because they execute project code |
+| Business logic (AI) | Prices trusted from the client, negative quantities, coupon reuse, double payment, oversized refunds, wrong status changes |
 | Claude code review | Users reaching other users' data, admin pages without login checks, unverified tokens, injection, weak password storage, missing rate limits, unsafe uploads, risky deploy settings |
 
 On a fresh clone, vulnerable npm libraries are still found from the lockfile, but some JavaScript
