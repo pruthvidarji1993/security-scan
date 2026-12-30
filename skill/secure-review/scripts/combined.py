@@ -11,10 +11,15 @@ PROMPT = """These repositories are parts of one product. Check only problems tha
 - login, token or cookie settings that do not match, and checks done only on the client
 Do not repeat problems that sit inside one repository. Read the code to prove each point.
 
+`kind` is `security` only when someone could get data, money or access they should not have. A broken call, a
+missing route or a mismatched value that only stops a feature from working is `functional`, and so is a request that
+the other side rejects (for example one sent without a login header). `severity` is the
+security impact for `security`, and how much of the product stops working for `functional` (never `critical`).
+
 {repos}
 
 Reply with ONLY this JSON as your entire final message, no markdown fences:
-{{"checks": [{{"status": "confirmed|suspicion", "severity": "critical|high|medium|low", "title": "plain words",
+{{"checks": [{{"kind": "security|functional", "status": "confirmed|suspicion", "severity": "critical|high|medium|low", "title": "plain words",
 "detail": "what goes wrong, short sentences", "fix": "next step",
 "evidence": [{{"repo": "name from the list", "file": "path inside it", "line": 1}}]}}]}}
 An empty list is a valid answer. `confirmed` only when you read both sides. Never write a secret value. Do not
@@ -48,7 +53,10 @@ def findings(data, repos):
             real = real and ok
             refs.append(f"{e.get('repo')}: {file}" + (f":{e['line']}" if isinstance(e.get("line"), int) else ""))
         severity = c.get("severity") if c.get("severity") in ("critical", "high", "medium", "low") else "medium"
-        out.append({"status": "confirmed" if c.get("status") == "confirmed" and refs and real else "suspicion",
+        kind = "security" if c.get("kind") == "security" else "functional"
+        if kind == "functional" and severity == "critical":
+            severity = "high"
+        out.append({"kind": kind, "status": "confirmed" if c.get("status") == "confirmed" and refs and real else "suspicion",
                     "severity": severity, "title": str(c["title"])[:200], "detail": str(c.get("detail") or "")[:800],
                     "fix": str(c.get("fix") or "")[:400], "where": refs[:6]})
     return out
@@ -66,7 +74,7 @@ def page(css, rows, cross, note, date):
         between = f"<div class='warn'><strong>Not checked.</strong> {e(note)}</div>"
     else:
         between = table(["Rating", "Problem", "What goes wrong", "Where", "What to do"], "".join(
-            f"<tr><td>{e(c['severity'].title())}<br><small class='kpi-note'>{'Confirmed' if c['status'] == 'confirmed' else 'Needs manual test'}</small></td>"
+            f"<tr><td>{e(c['severity'].title())}<br><small class='kpi-note'>{'Security' if c['kind'] == 'security' else 'Works wrongly, not a security hole'}<br>{'Confirmed' if c['status'] == 'confirmed' else 'Needs manual test'}</small></td>"
             f"<td>{e(c['title'])}</td><td>{e(c['detail'])}</td><td>{'<br>'.join(e(w) for w in c['where'])}</td><td>{e(c['fix'])}</td></tr>"
             for c in cross)) if cross else "<p>No problem between the repositories was found by reading the code. This is not proof there is none.</p>"
         between += f"<p class='kpi-note'>{e(note)}</p>" if note else ""

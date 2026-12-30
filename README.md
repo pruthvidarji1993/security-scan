@@ -1,45 +1,47 @@
 # security-scan
 
-![security-scan: one command security scan for any project](docs/social-preview.png)
+![security-scan: security, business-logic and compliance checks for any project, in one report](docs/social-preview.png)
 
 ## What is this?
 
-**security-scan** is a one-command security checkup for any software project. Point it at a
-project folder and it tells you, in plain language, where the security risks are and how to fix
-them — no security background needed, and nothing to configure per project.
+**security-scan** is a one-command checkup for any software project. Point it at a project folder and it tells
+you, in plain language, where the security risks are, which business rules can be abused, and which privacy and
+compliance gaps the code shows, with how to fix each one. No security background needed.
 
-It works out what your project is built with (Next.js, React, Node API, Django, Flask, FastAPI,
-PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), runs
-the right security tools for it, and can then have Claude read your code for the problems tools
-usually miss: users seeing other users' data, missing login checks, forged tokens and similar
-flaws. You do not set anything up per project.
+It works out what your project is built with (Next.js, React, Node and NestJS APIs, Vue/Nuxt, Angular, Django,
+Flask, FastAPI, PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker),
+runs the right security tools for it, and can then have Claude read your code for what tools usually miss.
+
+| You get | What it answers |
+|---|---|
+| **Security** | Can someone read or change other users' data, skip login, inject commands, or use a leaked key? |
+| **Business logic and money** | Can a price be changed by the client, a coupon reused, a payment doubled, a refund oversized? |
+| **Compliance** | Which privacy and industry rules may apply to this product, and what is missing in the code? |
+| **Dependencies and versions** | Which libraries have known flaws, and which frameworks no longer get security fixes? |
+| **Code health** | Missing timeouts, unsafe retries, missing transactions, missing tests, very large files |
+| **A plan** | A score, what to fix first, effort for each fix, and what changed since the last scan |
 
 ## Why use it
 
-- **Zero setup.** It detects your stack and picks the right checks itself — you never choose a
-  security standard or configure a tool.
-- **Finds what basic tools miss.** Automated scanners are good at spotting risky code patterns and
-  outdated libraries, but they cannot tell whether a login page actually checks who is logging in,
-  or whether one user can read another user's data. The optional Claude code review looks for
-  exactly that kind of real-world, human-style flaw.
-- **One clear report, not ten tool outputs.** Every tool's findings are merged into a single HTML
-  report: a plain-language risk summary, the affected file and line, how someone could exploit it,
-  and how to fix it — ready to read yourself or send straight to a client.
-- **Safe to run on anything.** It only reads your project. It never edits, installs, or commits
-  anything in it.
-- **Pay only for what you choose.** The automated scanners (SAST, dependency, and secret scanning)
-  are always free. The Claude code review is optional, and the token cost is shown at the end of
-  every run.
-- **Scales from one developer to a whole team.** Run it by hand on one project, schedule it weekly
-  across every project on a machine, wire it into CI, or use it as a `/secure-review` skill inside
-  Claude Code.
+- **Zero setup.** It detects your stack and picks the right checks itself.
+- **Understands the product first.** It works out the industry, countries, user roles, main flows and sensitive
+  data, marks each as Known or Assumed, and uses that to judge risk and choose compliance rules.
+- **Finds what basic tools miss.** Scanners cannot tell whether one user can read another user's data. The optional
+  Claude review looks for exactly that, and a second pass tries to disprove every Critical and High finding.
+- **One report, ready for a client.** Plain language, the affected file and line, how it could be exploited, and how
+  to fix it. Secrets are masked, and the report is checked before it is saved.
+- **Honest about limits.** What was not checked says so. It never claims a product is secure or compliant.
+- **Safe to run.** `scan.py` / `run.sh` only read your project and save reports outside it.
+- **Pay only for what you choose.** Scanners are free. The Claude review is optional, and its cost is shown.
+- **One developer or a whole team.** Run it by hand, on several repositories together, on a schedule, in CI with a
+  pass/fail result, or as `/secure-review` inside Claude Code.
 
 ## How it works
 
 ![How a scan runs: run one command, check tools, detect your stack, run scanners and an optional AI review, get one HTML report](docs/how-it-works.gif)
 
 A missing tool is offered for install before anything else runs. Scanners (SAST, dependencies,
-secrets) always run and are free. The Claude code review is the one optional, paid step — on by
+secrets) run by default and are free. The Claude code review is the one optional, paid step — on by
 default when you answer the questions, skippable with `--no-ai`. Both feed one merged, verified
 HTML report. Every run after the first only looks at what changed since the last scan (unless you
 ask for a full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
@@ -205,6 +207,15 @@ Without `--fail-on` the step passes even when findings exist. To fail the build,
 
 ## Reading the report
 
+The report starts with a cover (audit ID, created and updated dates, version), then:
+
+1. **Executive summary:** score, overall risk, compliance rating, what to do first
+2. **Risk context:** which sensitive data the findings put at risk (when the review identified it)
+3. **Compliance:** each rule, why it was chosen, what was seen in the code, gaps and linked findings
+4. **Scope and method:** what was and was not checked
+5. **Project snapshot:** product, users, flows, countries, framework support, API routes and their login checks
+6. **Detailed findings**, **action plan**, and **appendices** (OWASP checklists and all findings)
+
 - **Overall risk** is the worst confirmed security problem: Critical, High, Moderate, Low, or
   No confirmed issues. A confirmed Critical or High compliance problem raises it too.
 - **Compliance** is rated separately: the worst confirmed compliance finding, or the number of compliance gaps.
@@ -246,7 +257,8 @@ Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report
 
 Each repository gets its own report. `combined.html` shows each one's ratings and links to them, and with the AI
 review it also checks between them: routes one side calls, roles and permissions, status values, and login settings.
-A confirmed Critical or High problem between repositories fails `--fail-on`. These checks read the folders as they
+A confirmed Critical or High **security** problem between repositories fails `--fail-on`. Mismatches that only break a
+feature are listed but never fail the build. These checks read the folders as they
 are checked out.
 
 ## Time and cost

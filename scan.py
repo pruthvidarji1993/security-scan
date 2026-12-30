@@ -1443,7 +1443,7 @@ def main():
         summary, cross, note = combine(explicit, reports, state, day_dir, cfg)
         say(f"combined summary: {summary}")
         if fail_on:
-            blocking.extend(("between repositories", c) for c in cross or () if c["status"] == "confirmed"
+            blocking.extend(("between repositories", c) for c in cross or () if c["status"] == "confirmed" and c["kind"] == "security"
                             and c["severity"] in (("critical",) if fail_on == "critical" else ("critical", "high")))
             if cross is None:
                 problems.append(f"the checks between repositories did not run: {note}")
@@ -1897,9 +1897,11 @@ def selftest():
         (t / "web/a.ts").write_text("x"); (t / "api/b.ts").write_text("y")
         repos = [{"name": n, "path": str(t / n), "routes": [], "roles": []} for n in ("web", "api")]
         got = combined.findings({"checks": [
-            {"status": "confirmed", "severity": "high", "title": "<b>", "evidence": [{"repo": "web", "file": "a.ts", "line": 1}]},
+            {"status": "confirmed", "kind": "security", "severity": "high", "title": "<b>", "evidence": [{"repo": "web", "file": "a.ts", "line": 1}]},
             {"status": "confirmed", "severity": "odd", "title": "ghost", "evidence": [{"repo": "api", "file": "../web/a.ts"}]},
-            "junk"]}, repos)
+            "junk", {"kind": "functional", "severity": "critical", "title": "no route"}]}, repos)
+        assert (got[2]["kind"], got[2]["severity"]) == ("functional", "high"), got[2]
+        got = got[:2]
         assert [(c["status"], c["severity"]) for c in got] == [("confirmed", "high"), ("suspicion", "medium")], got
         page = combined.page("", [{"name": "web", "risk": "High", "compliance": "x", "counts": "1", "link": ""}], got, "", "d")
         assert "&lt;b&gt;" in page and "Needs manual test" in page and combined.findings("junk", repos) is None

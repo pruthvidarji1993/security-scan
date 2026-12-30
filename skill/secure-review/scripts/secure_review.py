@@ -1371,7 +1371,9 @@ def render(scan, review, findings, fixed=None, scan_number=1):
 # Words that name a secret rather than being one. Redacting them blanks ordinary report text
 # ("Possible hardcoded [redacted]"), and a value that is just the word "password" gives nothing away.
 GENERIC_WORDS = {"password", "passwd", "pass", "secret", "token", "key", "apikey", "api_key", "username",
-                 "credential", "credentials", "changeme", "example", "placeholder"}
+                 "credential", "credentials", "changeme", "example", "placeholder",
+                 # role and account names: quoted beside a password, and hiding them would garble the whole report
+                 "admin", "administrator", "user", "guest"}
 SECRET_HINT = re.compile(r"secret|password|passwd|credential|api.?key|private.?key|hard.?code|B10[567]", re.I)
 
 
@@ -2000,6 +2002,9 @@ def cmd_selftest(_):
         assert "no longer match" in run4(good, {**f4, "evidence": [{"loc": "a.js:1", "code": "y = 2"}]})[1][0]
     kept = render({**scan, "tools": [], "findings": []}, {"summary": {}}, [], None, 3)
     assert "<dt>Version</dt><dd>3</dd>" in kept and "<dt>Created</dt>" in kept and "Poppins" not in kept and "Risk context" not in kept
+    assert _fmt_date("2026-12-30") == "30/12/2026" and _fmt_date("2026-12-30T13:05") == "30/12/2026 01:05 PM"
+    assert secret_literals_for("VALUES('a@b.test','admin123','admin')") >= {"admin123"}
+    assert "admin" not in secret_literals_for("password = 'admin'")
     law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
     assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
     assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"
@@ -2263,7 +2268,7 @@ def cmd_selftest(_):
 
 def _fmt_date(d):
     try:
-        return datetime.datetime.fromisoformat(d).strftime("%d/%m/%Y %I:%M %p")
+        return datetime.datetime.fromisoformat(d).strftime("%d/%m/%Y %I:%M %p" if len(d) > 10 else "%d/%m/%Y")
     except (ValueError, TypeError):
         return d
 
