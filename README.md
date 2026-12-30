@@ -119,15 +119,15 @@ added, edited or committed.
 
 **4. Answer the short questions** (see [Choosing what to scan](#choosing-what-to-scan)): how to run
 (with or without Claude), which scanners, which areas Claude should review, and which model.
-**Pressing Enter on every question runs the three automatic scanners only, with no Claude review.**
-To get the Claude code review, choose mode 2 or 3 in question 1.
+**Pressing Enter on every question now runs the scanners and the full Claude review, which uses tokens.** The
+first question shows a cost estimate; choose 1 for the free scanners only.
 
 ## Choosing what to scan
 
 In a terminal, the scan asks a few questions. Type numbers separated by commas. Every list ends
 with **All** and **Skip (none)**; `n` also means none.
 
-1. **How should the scan run?** (Enter = 1)
+1. **How should the scan run?** (Enter = 2)
    1) Scanners only (free, no Claude), 2) Scanners + AI review (uses tokens), 3) AI review only (uses tokens).
 2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks,
    container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
@@ -162,6 +162,7 @@ Add these after the command (or after the path). Any option skips the question i
 | `--branch latest\|current\|<name>` | Branch to scan (default `current`: your checkout) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
+| `--combine` | With two or more paths: one summary page over them, plus checks between them |
 | `--fail-on critical\|high` | Exit with an error when open findings at that level remain (see CI) |
 
 Example: `--types sast,secrets --focus authz,keys --model sonnet` asks nothing and runs two
@@ -236,6 +237,17 @@ The report is a single HTML file (light and dark mode, an "Export as PDF" button
 
 Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report.html`, next to
 `findings.txt` (a plain list for developers).
+
+## Several repositories in one product
+
+```bash
+./run.sh ../web ../api ../mobile --combine
+```
+
+Each repository gets its own report. `combined.html` shows each one's ratings and links to them, and with the AI
+review it also checks between them: routes one side calls, roles and permissions, status values, and login settings.
+A confirmed Critical or High problem between repositories fails `--fail-on`. These checks read the folders as they
+are checked out.
 
 ## Time and cost
 

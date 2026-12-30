@@ -4,7 +4,8 @@
 Per repo: deterministic scan (secure-review skill) -> best-effort AI review via
 headless `claude -p` -> HTML report. The branch with the newest commit is the one scanned. A repo is rescanned only
 when that commit moved, and then only the commits since the last completed scan. A folder without git
-history is scanned as it is. Stdlib only. Usage: scan.py [path...] [--full] [--fail-on critical|high] [--selftest]
+history is scanned as it is. Stdlib only. Usage: scan.py [path...] [--full] [--combine] [--fail-on critical|high] [--selftest]
+With --combine and two or more paths: also one summary page, with checks between the repositories.
 With --fail-on: exit 1 = open findings at that level or worse, exit 2 = the scan could not check everything.
 """
 import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
@@ -17,7 +18,8 @@ HERE = Path(__file__).resolve().parent
 SKILL = HERE / "skill" / "secure-review"
 RUNNER = SKILL / "scripts" / "secure_review.py"
 sys.path.insert(0, str(SKILL / "scripts"))
-import business, compliance  # noqa: E402  (they live with the skill, which also runs without this file)
+import business, combined, compliance, report_html  # noqa: E402  (they live with the skill, which also runs without this file)
+import secure_review  # noqa: E402
 STATE = HERE / "state.json"
 SKIP_DIRS = {"node_modules", ".venv", "venv", "vendor", ".next", "dist", "build", "out", ".nuxt", ".output",
              "_next", "chunks", ".svelte-kit", ".turbo", ".angular", "storybook-static"}
@@ -35,7 +37,7 @@ def die(msg):
 
 
 VALUE_FLAGS = ("--model", "--types", "--focus", "--speed", "--branch", "--fail-on")
-BARE_FLAGS = ("--no-ai", "--no-open", "--full", "--selftest")
+BARE_FLAGS = ("--no-ai", "--no-open", "--full", "--combine", "--selftest")
 
 
 def parse_paths(argv):
@@ -638,18 +640,30 @@ def q(n):
     return f"Question {n + ASK} of {3 + ASK}"
 
 
-def choose_mode(argv):
+def cost_hint(paths, per_round=40):
+    """What a first AI review of these folders roughly costs, from the README's measured $0.30-0.50 per round."""
+    n = sum(len(review_files(p, {})) if is_git(p) else len([f for f in list_files(p) if is_source(f)])
+            for p in paths if p.is_dir())
+    if not n:
+        return ""
+    rounds = -(-n // per_round)
+    return (f"  First AI review here: {n} files, about {rounds} round(s), roughly ${0.3 * rounds:.2f}-{0.5 * rounds:.2f} "
+            "plus the second check and compliance. Repeat scans read only what changed.")
+
+
+def choose_mode(argv, hint=""):
     """Run mode: 1 scanners only, 2 scanners + AI, 3 AI only. None = not asked (a flag already decided, or no terminal)."""
     if {"--no-ai", "--types", "--focus"} & set(argv):
         return None
     tty = tty_in()
     if not tty:
         return None
-    print("\nQuestion 1 of 4 - How should the scan run?\n  1) Scanners only (free, no AI)\n"
-          "  2) Scanners + AI review (uses tokens)\n  3) AI review only (uses tokens)", file=sys.stderr)
+    print("\nQuestion 1 of 4 - How should the scan run?\n  1) Scanners only (free, no AI; does not check login or "
+          "permission problems)\n  2) Scanners + AI review (suggested, uses tokens)\n  3) AI review only (uses tokens)"
+          + (f"\n{hint}" if hint else ""), file=sys.stderr)
     while True:
-        print("Your choice [1]: ", end="", file=sys.stderr, flush=True)
-        a = tty.readline().strip() or "1"
+        print("Your choice [2]: ", end="", file=sys.stderr, flush=True)
+        a = tty.readline().strip() or "2"
         if a in ("1", "2", "3"):
             return int(a)
         print("Enter 1-3.", file=sys.stderr)
@@ -760,7 +774,7 @@ def extract_json(text):
         return None
 
 
-def claude_pass(repo, out, timeout, prompt):
+def claude_pass(repo, out, timeout, prompt, extra_dirs=()):
     """One headless `claude -p` run. Returns (tokens, cost, error or None, the model's final text).
     No Edit/Write tool: the model answers in its final message instead of writing a file itself - one
     less tool round trip per pass, and the review stays provably read-only (it cannot touch any file,
@@ -779,7 +793,7 @@ def claude_pass(repo, out, timeout, prompt):
            "--no-session-persistence", "--setting-sources", "user", "--safe-mode",
            "--exclude-dynamic-system-prompt-sections", *(["--model", MODEL] if MODEL else []),
            *(["--effort", EFFORT] if EFFORT else []),
-           "--add-dir", str(out), "--add-dir", str(SKILL),
+           "--add-dir", str(out), "--add-dir", str(SKILL), *(a for d in extra_dirs for a in ("--add-dir", str(d))),
            "--allowedTools", "Read", "Grep", "Glob"]
     try:
         r = subprocess.run(cmd, cwd=repo, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
@@ -1187,8 +1201,17 @@ def history_file(repo, target, state_entry):
     return path
 
 
-def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="", cache=None):
-    out = day_dir / repo.name
+def report_names(repos):
+    """{repo: report folder name}; repos with the same folder name get a number."""
+    names, seen = {}, {}
+    for r in repos:
+        seen[r.name] = seen.get(r.name, 0) + 1
+        names[r] = r.name if seen[r.name] == 1 else f"{r.name}-{seen[r.name]}"
+    return names
+
+
+def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="", cache=None, name=None):
+    out = day_dir / (name or repo.name)
     out.mkdir(parents=True, exist_ok=True)
     say(f"scanning {repo.name} ({mode}); the first run installs scanners and can take a few minutes")
     with Heartbeat("scanning"):
@@ -1252,7 +1275,8 @@ def main():
     if "--no-ai" in sys.argv:
         cfg["ai_review"] = False
     global MODEL, TYPES, FOCUS, ASK
-    mode = choose_mode(sys.argv)
+    asking = tty_in() and not {"--no-ai", "--types", "--focus"} & set(sys.argv)
+    mode = choose_mode(sys.argv, cost_hint([Path(a).expanduser().resolve() for a in paths]) if asking else "")
     ASK = mode is not None
     if mode == 1:
         cfg["ai_review"] = False
@@ -1350,6 +1374,7 @@ def main():
             todo.append((repo, p, extra, target))
     # never-scanned first, then least recently scanned, so a capped run still rotates fairly
     todo.sort(key=lambda t: state.get(str(t[0]), {}).get("at", ""))
+    names, reports = report_names([t[0] for t in todo]), {}
     for repo, (mode, base), head, target in todo[: cfg["max_repos_per_run"]]:
         if target:
             say(f"{repo.name}: scanning branch {target['name']} (last commit {target['date']})"
@@ -1368,9 +1393,10 @@ def main():
             with checkout(repo, target) as src:
                 res = scan_repo(src, mode, base, day_dir, run_cfg, entry.get("pending", []),
                                 history_file(repo, target, entry), target["name"] if target else "",
-                                HERE / "history" / f"{hashlib.sha256(str(repo).encode()).hexdigest()[:16]}.cache.json")
+                                HERE / "history" / f"{hashlib.sha256(str(repo).encode()).hexdigest()[:16]}.cache.json",
+                                names[repo])
         except Exception as e:  # one bad repo must not stop the run
-            crash_dir = day_dir / repo.name
+            crash_dir = day_dir / names[repo]
             crash_dir.mkdir(parents=True, exist_ok=True)
             (crash_dir / "crash.log").write_text(traceback.format_exc())
             say(f"{repo.name}: crashed ({type(e).__name__}: {e}); traceback in {crash_dir}/crash.log")
@@ -1386,8 +1412,10 @@ def main():
                     problems.append(f"{repo.name}: {len(res['left'])} file(s) were not read by the AI review")
                 if res.get("failed"):
                     problems.append(f"{repo.name}: {', '.join(res['failed'])} failed")
+        if res["status"] == "scanned":
+            reports[repo] = day_dir / names[repo] / "report.html"
         if explicit and res["status"] == "scanned":
-            html_reports.append((day_dir / repo.name / "report.html", res["risk"]))
+            html_reports.append((day_dir / names[repo] / "report.html", res["risk"]))
         # Remember the commit only once the review finished, so a failed or timed-out review is
         # retried next run instead of its commits being skipped for good.
         # a run limited to some scanners or some AI focus areas must not mark the commit as fully scanned
@@ -1397,7 +1425,7 @@ def main():
             head, files = head if isinstance(head, tuple) else (head, None)
             state[str(repo)] = {"sha": head, "at": now, **({"branch": target["name"]} if target else {}), **({"files": files} if files else {}),
                                 "ai": res["review"] != "disabled", "pending": res.get("left", []), "failed": res.get("failed", []),
-                                "report": str(day_dir / repo.name / "report.html"),
+                                "report": str(day_dir / names[repo] / "report.html"),
                                 "full_at": now if mode == "full" else prev.get("full_at", prev.get("at", now)),
                                 "full_sha": head if mode == "full" else prev.get("full_sha", prev.get("sha"))}
             STATE.write_text(json.dumps(state, indent=1))
@@ -1406,6 +1434,19 @@ def main():
                      f"{res.get('counts', {})} review={res.get('review', '')}"))
     for repo, *_ in todo[cfg["max_repos_per_run"]:]:
         rows.append((repo.name, "deferred to next run", "", "", ""))
+
+    if "--combine" in sys.argv:
+        for repo in explicit:  # not scanned again this time: its last report still describes it
+            last = state.get(str(repo), {}).get("report")
+            if repo not in reports and last and Path(last).exists():
+                reports[repo] = Path(last)
+        summary, cross, note = combine(explicit, reports, state, day_dir, cfg)
+        say(f"combined summary: {summary}")
+        if fail_on:
+            blocking.extend(("between repositories", c) for c in cross or () if c["status"] == "confirmed"
+                            and c["severity"] in (("critical",) if fail_on == "critical" else ("critical", "high")))
+            if cross is None:
+                problems.append(f"the checks between repositories did not run: {note}")
 
     lines = [f"# Security scan {day_dir.name}", "", "| repo | status | mode | risk | detail |", "|---|---|---|---|---|"]
     lines += [f"| {' | '.join(r)} |" for r in sorted(rows)]
@@ -1468,6 +1509,49 @@ def verdict(level, blocking, manual, problems):
 def contextlib_quiet():
     import contextlib, io
     return contextlib.redirect_stderr(io.StringIO())
+
+
+def combine(repos, reports, state, day_dir, cfg):
+    """(path of the combined page, checks between the repositories or None, why not)."""
+    rows, parts = [], []
+    for repo, name in report_names(repos).items():
+        report = reports.get(repo)
+        review = load_json(report.parent / "review.json", {}) if report else {}
+        target = target_branch(repo, cfg["branch"]) if is_git(repo) else None
+        stored = load_json(history_file(repo, target, state.get(str(repo), {})), {}).get("findings", {})
+        shown = [f for f in stored.values() if f.get("status") not in ("fixed", "false-positive")]
+        _, gaps, assessed = report_html.compliance_status(review)
+        counts_ = {s: sum(f.get("severity") == s for f in shown) for s in secure_review.SEVERITIES}
+        rows.append({"name": name, "link": os.path.relpath(report, day_dir) if report else "",
+                     "risk": secure_review.rating(shown, bool(review)) if report else "Not assessed",
+                     "compliance": secure_review.compliance_rating(shown, gaps, assessed) if report else "Not assessed",
+                     "counts": ", ".join(f"{n} {s}" for s, n in counts_.items() if n) or "none" if report else "-"})
+        if review:
+            parts.append({"name": name, "path": str(repo), "routes": review.get("routes") or [],
+                          "roles": (report_html.profile_of(review) or {}).get("roles", [])})
+    cross, note = None, ""
+    if len(repos) < 2:
+        note = "Give two or more project paths."
+    elif not cfg["ai_review"]:
+        note = "These checks need the AI review."
+    elif len(parts) < 2:
+        note = "Fewer than two repositories have an AI review."
+    else:
+        say(f"AI review: checks between {len(parts)} repositories")
+        with Heartbeat("cross-repository checks"):
+            t, c, err, result = claude_pass(Path(parts[0]["path"]), day_dir, cfg["review_timeout_sec"],
+                                            combined.prompt(parts), [p["path"] for p in parts[1:]])
+        global TOKENS, COST
+        TOKENS, COST = TOKENS + t, COST + c
+        cross = combined.findings(extract_json(result), parts)
+        note = "Read from the folders as they are checked out now." if cross is not None else \
+            f"The AI gave no usable answer ({err or 'unparseable output'})."
+        if cross is not None and len(parts) < len(repos):
+            note += f" Only {len(parts)} of {len(repos)} repositories were included."
+    path = day_dir / "combined.html"
+    page = combined.page(report_html.CSS, rows, secure_review.mask_all(cross), note, f"{datetime.now():%Y-%m-%d %H:%M}")
+    path.write_text(page, encoding="utf-8")
+    return path, cross, note
 
 
 def selftest():
@@ -1806,6 +1890,20 @@ def selftest():
     with contextlib_quiet():
         assert verdict("high", [("p", {"severity": "high", "title": "t"})], 0, ["x"]) == 1
         assert verdict("high", [], 0, ["x"]) == 2 and verdict("high", [], 3, []) == 0
+    assert list(report_names([Path("/a/app"), Path("/b/app")]).values()) == ["app", "app-2"]
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        (t / "web").mkdir(); (t / "api").mkdir()
+        (t / "web/a.ts").write_text("x"); (t / "api/b.ts").write_text("y")
+        repos = [{"name": n, "path": str(t / n), "routes": [], "roles": []} for n in ("web", "api")]
+        got = combined.findings({"checks": [
+            {"status": "confirmed", "severity": "high", "title": "<b>", "evidence": [{"repo": "web", "file": "a.ts", "line": 1}]},
+            {"status": "confirmed", "severity": "odd", "title": "ghost", "evidence": [{"repo": "api", "file": "../web/a.ts"}]},
+            "junk"]}, repos)
+        assert [(c["status"], c["severity"]) for c in got] == [("confirmed", "high"), ("suspicion", "medium")], got
+        page = combined.page("", [{"name": "web", "risk": "High", "compliance": "x", "counts": "1", "link": ""}], got, "", "d")
+        assert "&lt;b&gt;" in page and "Needs manual test" in page and combined.findings("junk", repos) is None
+        assert "Not checked" in combined.page("", [], None, "no AI", "d")
     hint = cross_ref_hint(["src/routes/orders.js", "src/middleware/auth.js", "src/policies/orderPolicy.js", "src/models/order.js"])
     assert "middleware/auth.js" in hint and "policies/orderPolicy.js" in hint and "routes/orders.js" not in hint, hint
     assert cross_ref_hint(["src/routes/orders.js", "src/models/order.js"]) == ""  # no auth/middleware file: nothing to hint
