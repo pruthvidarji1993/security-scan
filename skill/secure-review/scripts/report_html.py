@@ -168,7 +168,7 @@ def attach_evidence(root, findings, context=2, max_lines=12, mask=lambda text, f
     root = Path(root).resolve()
     cache = {}
     for f in findings:
-        if f.get("evidence") or not (f.get("file") and f.get("line")) or f.get("source") == "gitleaks":
+        if f.get("evidence") or f.get("moved_away") or not (f.get("file") and f.get("line")) or f.get("source") == "gitleaks":
             continue
         try:
             p = (root / f["file"]).resolve()
@@ -486,7 +486,11 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         if mroots and sr.mobile_category(f) and in_mobile(f):
             rows.append(("OWASP Mobile 2024", e(f"{sr.mobile_category(f)} {sr.MOBILE.get(sr.mobile_category(f), '')}")))
         if f.get("carried"):
-            rows.append(("Last check", "Found in an earlier scan. This scan did not check it again, so it stays open."))
+            rows.append(("Last check", ("Found in an earlier scan. This review rejected a similar result in this file, which "
+                                         "may not be the same one, so it stays open. Check it by hand." if f.get("held") else
+                                         "Found in an earlier scan. This scan did not check it again, so it stays open.")
+                         + (" The flagged line could not be found again, so no code is shown and the line number "
+                            "may be out of date." if f.get("moved_away") else "")))
         if f.get("cwe"):
             rows.append(("CWE", e(f["cwe"])))
         rows.append(("Check ID", e(f"{f['source']}:{f['rule']}".strip(':') + (f" · {f['id']}" if f.get("id") else ""))))
