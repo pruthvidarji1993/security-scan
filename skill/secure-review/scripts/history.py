@@ -18,7 +18,7 @@ from pathlib import Path
 PREFIX = {"security": "SEC", "quality": "QLT", "compliance": "CMP"}
 # Dropped when writing a finding into history: either regenerated every render (evidence/did text) or
 # meaningful only for this run (carried/fixed_at), not something to replay into a future run.
-DROP = {"evidence", "evidence_problem", "hist_status", "carried"}
+DROP = {"evidence", "evidence_problem", "hist_status", "carried", "moved_away", "held"}
 
 
 def path_for(base_dir, project):
@@ -50,8 +50,9 @@ def anchor(line):
     return hashlib.sha256(line.encode()).hexdigest()[:12] if line else None
 
 
-def match(prior, findings):
-    """{index in findings: prior record}, one to one, best pairs first."""
+def match(prior, findings, strict=False):
+    """{index in findings: prior record}, one to one, best pairs first. `strict`: the key alone is not enough, the
+    pair must also share the flagged code or the line."""
     by_key, pairs = {}, []
     for n, rec in enumerate(prior):
         by_key.setdefault(key_of(rec), []).append(n)
@@ -59,6 +60,8 @@ def match(prior, findings):
         for n in by_key.get(key_of(f), ()):
             rec = prior[n]
             same_code = bool(f.get("anchor")) and f["anchor"] == rec.get("anchor")
+            if strict and not (same_code or f.get("line") == rec.get("line")):
+                continue
             pairs.append((not same_code, f.get("title") != rec.get("title"), rec.get("status") == "fixed",
                           abs((f.get("line") or 0) - (rec.get("line") or 0)), n, i))
     out, used = {}, set()
@@ -99,7 +102,14 @@ def reconcile(hist, findings, mode, changed_files, today, rechecked=None, dismis
             cat = f.get("category", "security")
             counters[cat] = counters.get(cat, 0) + 1
             f["did"], f["first_seen"], f["hist_status"] = f"{PREFIX.get(cat, 'SEC')}-{counters[cat]:02d}", today, "new"
-    gone = {r["did"] for r in match([r for r in prior if r["did"] not in seen], list(dismissed)).values()}
+    unseen = [r for r in prior if r["did"] not in seen and r.get("status") != "fixed"]
+    dismissed = list(dismissed)
+    sure = match(unseen, dismissed, strict=True)
+    gone = {r["did"] for r in sure.values()}
+    # A dismissal that only shares the rule and file may or may not be about that record: it is neither removed
+    # nor called Fixed.
+    held = {r["did"] for r in match([r for r in unseen if r["did"] not in gone],
+                                    [f for i, f in enumerate(dismissed) if i not in sure]).values()}
     fixed, carried = [], []
     for rec in prior:
         if rec["did"] in seen or rec.get("status") == "fixed":
@@ -107,10 +117,11 @@ def reconcile(hist, findings, mode, changed_files, today, rechecked=None, dismis
         if rec["did"] in gone:
             continue
         done = covered(rec.get("file"), mode, changed_files) if rechecked is None else rechecked(rec)
-        if done:
+        if done and rec["did"] not in held:
             fixed.append(rec)
         else:  # its F001/A001 id belongs to the earlier scan and would clash with this scan's ids
-            carried.append({**{k: v for k, v in rec.items() if k != "id"}, "hist_status": "open", "carried": True})
+            carried.append({**{k: v for k, v in rec.items() if k != "id"}, "hist_status": "open", "carried": True,
+                            **({"held": True} if rec["did"] in held else {})})
     return findings + carried, [{**f, "status": "fixed", "fixed_at": today} for f in fixed], counters
 
 

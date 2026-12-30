@@ -1339,29 +1339,60 @@ def secret_literals_for(line):
 
 # Secrets in code samples, also on lines that no scanner flagged (a sample shows the lines around a finding).
 # Every repeat is bounded: a crafted or minified line must not make the match slow.
-_SECRET_NAME = (r"(?:passw(?:or)?d|passphrase|pwd|secret|token|credential|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
+_SECRET_NAME = (r"(?:passw(?:or)?d|passphrase|pwd|(?<![A-Za-z])pass(?![A-Za-z])|(?-i:(?<=[A-Za-z])Pass(?![a-z]))|"  # DB_PASS, smtpPass, DBPass
+                r"(?:db|pg|smtp|mysql)pass(?![A-Za-z])|"
+                r"secret|token|credential|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
                 r"encryption[_\-]?key|signing[_\-]?key|account[_\-]?key|connection[_\-]?string)[\w.\-]{0,40}")
 _QUOTED_SECRET = re.compile(  # name: "value", name = 'value', "name" => "value", define('NAME', 'value')
-    rf"""(?i)({_SECRET_NAME}["'`]?\]?(?:\s{{0,9}}:\s{{0,9}}[A-Za-z]\w{{0,40}})?\s{{0,9}}(?:[:=!]{{1,3}}>?|,)\s{{0,9}})(["'`])((?:(?!\2).){{3,1000}})\2""")
+    rf"""(?i)(?P<head>(?P<name>{_SECRET_NAME})["'`]?\]?(?:\s{{0,9}}:\s{{0,9}}[A-Za-z]\w{{0,40}})?\s{{0,9}}(?P<sep>[:=!]{{1,3}}>?|,)"""
+    rf"""\s{{0,9}}(?:[brfu]{{1,2}}|[@$])?)(?P<q>["'`])(?P<value>(?:(?!(?P=q)).){{3,1000}})(?P=q)""")  # b'..', f"..", @".."
 _PLAIN_SECRET = re.compile(  # NAME=value, name: value, ENV NAME value: only in config files, where a value has no quotes
-    rf"""(?i)^(\s*(?:-\s*)?(?:(?:export|ENV|ARG)\s+)?["']?[\w.\-]{{0,60}}?{_SECRET_NAME}["']?\s{{0,9}}(?:[:=]|(?<=\w)\s)\s{{0,9}})([^\s"'#][^\s#]{{2,}}.*)$""")
+    rf"""(?i)^(?!\s*(?:proxy|fastcgi|uwsgi|scgi|grpc|auth)_pass\s)(\s*(?:-\s*)?(?:(?:export|ENV|ARG)\s+)?["']?[\w.\-]{{0,60}}?{_SECRET_NAME}["']?\s{{0,9}}(?:[:=]|(?<=\w)\s)\s{{0,9}})([^\s"'#][^\s#]{{2,}}.*)$""")
 _CONFIG_FILE = re.compile(r"(?i)(^|/)(\.env[^/]*|[^/]*(dockerfile|containerfile|jenkinsfile)[^/]*|"
                           r"[^/]+\.(ya?ml|env|properties|ini|conf|cfg|toml|tfvars|sh|bash|npmrc))$")
 _TOKEN_FORMATS = re.compile(
     r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w\-]{16,}|xox[abeoprs]-[\w\-]{10,}|"
     r"(?:sk|rk|pk)_(?:live|test)_\w{10,}|sk-[\w\-]{20,}|AIza[\w\-]{30,}|eyJ[\w\-]{8,}\.eyJ[\w\-]{8,}\.[\w\-]*|"
+    # a token has a digit, mixed case or 16+ characters; "Basic authentication" has none of these
+    r"(?<=(?i:bearer) )(?=[\w.~+/|\-]{0,200}\d|[\w.~+/|\-]{0,200}[a-z][\w.~+/|\-]{0,200}[A-Z]|[\w.~+/|\-]{16})[\w.~+/|\-]{8,}={0,2}|"
+    r"(?<=(?i:basic) )(?=[A-Za-z0-9+/]{0,200}[\d=]|[A-Za-z0-9+/]{0,200}[a-z][A-Za-z0-9+/]{0,200}[A-Z]|[A-Za-z0-9+/]{16})[A-Za-z0-9+/]{8,}={0,2}|"
     r"(?<=://)[^\s:/@\"']{0,100}:[^\s/@\"']{1,200}(?=@)|^[\s\"']*[A-Za-z0-9+/]{40,}={0,2}[\s\"',;+]*$", re.M)
 # A reference to a secret, not a secret: ${DB_PASSWORD}, $TOKEN, {{ secret }}, <your-token>, true, 3600
 _REFERENCE = re.compile(r"""(?i)^(?:\$|\{\{|<|%|!|&|\*|\||>|process\.env|os\.environ|env\(|true\b|false\b|null\b|none\b|\d{1,6}$)""")
+
+
+# Quoted words next to a secret-like name that are not secrets: field names in a list, and kinds of token
+_FIELD_NAME = re.compile(r"(?i)^(?:(?:confirm|new|old|current|repeat)_?pass(?:word)?|(?:access|refresh|id|csrf|reset|auth)_?token)$")
+_KIND_NAME = re.compile(r"(?i)(?:type|kind|field)$")
+_KIND_WORDS = {"refresh", "access", "bearer", "basic", "password", "text", "jwt"}
+
+
+def _mask_quoted(text):
+    spans, pos = [], 0
+    while m := _QUOTED_SECRET.search(text, pos):
+        # every name is looked at, also one inside an earlier value, so no match can hide the next one
+        pos = m.end("name")
+        name, sep, value = m["name"], m["sep"], m["value"]
+        if (_REFERENCE.match(value)
+                or " " in value and not re.search(r"\d", value)  # a message ("Enter your password"), not a secret
+                or sep == "," and (_FIELD_NAME.match(value) or name.lower() == "pass" and value.lower() in ("fail", "skip", "warn"))
+                or _KIND_NAME.search(name) and value.lower() in _KIND_WORDS):
+            continue
+        start, end = m.span("value")
+        if spans and start <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    for start, end in reversed(spans):
+        text = text[:start] + "[redacted]" + text[end:]
+    return text
 
 
 def mask_secrets(text, file=""):
     """Replace secret values in a piece of source code. `file` decides if values without quotes count (config files)."""
     if not text:
         return text
-    # words with spaces and no digit are a message ("Enter your password"), not a secret
-    prose = lambda v: " " in v and not re.search(r"\d", v)
-    text = _QUOTED_SECRET.sub(lambda m: m.group() if _REFERENCE.match(m[3]) or prose(m[3]) else f"{m[1]}{m[2]}[redacted]{m[2]}", text)
+    text = _mask_quoted(text)
     if _CONFIG_FILE.search(file or ""):
         text = "\n".join(m[1] + "[redacted]" if (m := _PLAIN_SECRET.match(l)) and not _REFERENCE.match(m[2]) else l
                          for l in text.split("\n"))
@@ -1444,14 +1475,49 @@ def check_locations(root, findings):
             f["status"], f["evidence_problem"] = "suspicion", problem + " Check it by hand before you rely on it."
 
 
+_VALUES = re.compile(r"""(["'`])(?:(?!\1).)*\1|(?<=[=:])\s*\S.*""")  # quoted and assigned values
+
+
 def add_anchors(root, findings):
     """Remember the flagged line (hashed) so history can follow a finding when its line number changes."""
     import history
     for f in findings:
-        if f.get("file") and f.get("line") and not is_secret_finding(f):
-            line = source_line(root, f["file"], f["line"])
-            if line:
-                f["anchor"] = history.anchor(line)
+        if not (f.get("file") and f.get("line")):
+            continue
+        line = source_line(root, f["file"], f["line"])
+        if line and is_secret_finding(f):
+            # Only the shape of the line is hashed, never the value. Two secrets can share a shape, so it
+            # identifies the line only when no other line in the file has it.
+            shape = lambda l: history.anchor(_VALUES.sub("", l))
+            lines = (Path(root) / f["file"]).read_text(encoding="utf-8", errors="ignore").splitlines()
+            line = _VALUES.sub("", line) if [shape(l) for l in lines].count(shape(line)) == 1 else None
+        if line and history.anchor(line):
+            f["anchor"] = history.anchor(line)
+
+
+def relocate(root, findings):
+    """A carried finding has the line number of an earlier scan. Move it to where its code is now; when the code
+    cannot be found, mark it so the report does not show other lines as its evidence."""
+    import history
+    if not Path(root).is_dir():
+        return
+    root = Path(root).resolve()
+    for f in findings:
+        if not (f.get("carried") and f.get("file") and f.get("line")):
+            continue
+        if is_secret_finding(f):  # its value is not in this run's redaction list: show no code at all
+            f["moved_away"] = True
+            continue
+        try:
+            p = (root / f["file"]).resolve()
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines() if root in p.parents else []
+        except (OSError, ValueError):
+            lines = []
+        found = [n for n, l in enumerate(lines, 1) if f.get("anchor") and history.anchor(l) == f["anchor"]]
+        if found:
+            f["line"] = min(found, key=lambda n: abs(n - f["line"]))
+        else:
+            f["moved_away"] = True
 
 
 def source_line(root, file, line):
@@ -1485,6 +1551,7 @@ def cmd_report(a):
         combined, fixed, counters = history.reconcile(
             hist, shown, scan["meta"]["mode"], scan["meta"].get("changedFiles"), today,
             recheck_test(scan, review), [f for f in merged if f["status"] == "false-positive"])
+        relocate(scan["meta"]["root"], combined)
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
         history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
@@ -1812,17 +1879,31 @@ def cmd_selftest(_):
                        ("a.ts", f"const jwtSecret: string = '{fake}';"), ("a.ts", f"password: `{fake}`,"), ("a.json", f'"password": "{fake}"'),
                        ("a.php", f"'password' => '{fake}',"), ("a.php", f"define('DB_PASSWORD', '{fake}');"), ("a.py", f"if password == '{fake}':"),
                        ("a.js", f"connect('postgres://app:{fake}@db:5432/x')"), ("a.js", "const k = 'AKIA" + "A1B2C3D4E5F6G7H8'"),
-                       ("key.ts", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7")):
+                       ("key.ts", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"),
+                       ("a.js", f"const DB_PASS = '{fake}'"), ("docker-compose.yml", f"  DB_PASS: {fake}"), (".env", f"SMTP_PASS={fake}"),
+                       ("a.js", f"auth: {{ user: u, pass: '{fake}' }}"), ("a.ts", f"const smtpPass = '{fake}'"), ("a.py", f"SECRET_KEY = b'{fake}'"),
+                       ("a.cs", f'var password = @"{fake}";'), ("a.js", f"Authorization: 'Bearer {fake}'"), ("a.sh", f"curl -H 'Authorization: Basic {fake}AB12='"),
+                       ("a.js", f"define('API_SECRET', '{fake}')"), ("a.ts", f"tokenType: '{fake}'"),
+                       ("a.js", f"login('admin', pass, 'token', '{fake}')"), ("a.js", f"['pass', 'password', '{fake}']"),
+                       ("a.js", "{ pass: \"run --password='%s' now\" }" % fake), ("a.js", "'&pass=' + enc({password: \"%s\"}) + ''" % fake),
+                       ("a.ts", f"passwordField: '{fake}'"), ("a.ts", f"const DBPass = '{fake}'"), ("a.ts", f"PGPASS = '{fake}'"),
+                       ("a.js", f"login('pass', '{fake}')"), ("a.js", f"'BEARER {fake}'"), ("Dockerfile", f"ENV DB_PASS {fake}")):
         got = mask_secrets(line, file)
         assert "[redacted]" in got and fake not in got and "A1B2C3D4" not in got, (file, line, got)
+    for value in ("Basic YWRtaW46YWRtaW4=", "Basic dXNlcjpwYXNz", "Bearer 3|kJshdfKJHsdf87sdfkjhsdf", "Bearer abcdefghijklmnopqrst"):
+        assert value.split()[1] not in mask_secrets(f"'{value}'", "a.js"), value
     for file, line in (("a.ts", "const token = req.headers.authorization;"), ("a.ts", "password: process.env.DB_PASSWORD,"),
                        ("docker-compose.yml", "      POSTGRES_PASSWORD: ${DB_PASSWORD}"), ("docker-compose.yml", "    image: postgres:latest"),
                        ("a.yml", "tokenExpiry: 3600"), ("a.ts", "await this.repo.findOne({ where: { id } });"), ("a.ts", "url: 'https://api.example.com/v1'"),
-                       ("a.ts", "if (!user.password) throw new Error('x');"), ("a.ts", "passwordRequired: 'Enter your password',"), ("Dockerfile", "FROM node:latest")):
+                       ("a.ts", "if (!user.password) throw new Error('x');"), ("a.ts", "passwordRequired: 'Enter your password',"), ("Dockerfile", "FROM node:latest"),
+                       ("a.ts", "const fields = ['password', 'confirmPassword']"), ("a.ts", "x('token', 'access_token')"),
+                       ("a.ts", "if (body.tokenType !== 'refresh') throw e"), ("a.ts", "const r = ['pass', 'fail']"),
+                       ("a.ts", "compass = 'north'; bypass: 'never'"), ("a.ts", "headers.auth = `Bearer ${token}`"), ("a.md", "Basic authentication"), ("a.md", "Basic Authentication"), ("a.md", "Bearer authentication"),
+                       ("nginx.conf", "    proxy_pass http://backend:8080;"), ("nginx.conf", "fastcgi_pass unix:/run/php.sock;")):
         assert mask_secrets(line, file) == line, (file, line, mask_secrets(line, file))
     import time
     t0 = time.process_time()
-    for w in ("token" * 400, "secret-" * 300, "-" * 2000, "://a:" * 400, "token: a " * 220):
+    for w in ("token" * 400, "secret-" * 300, "-" * 2000, "://a:" * 400, "token: a " * 220, "_pass" * 400, "Bearer " * 300):
         mask_secrets(w, "a.yml")
     assert time.process_time() - t0 < 2, "a crafted line must not make the report hang"
     with tempfile.TemporaryDirectory() as t:
@@ -1855,6 +1936,7 @@ def cmd_selftest(_):
     assert sg["fix"] == "", sg
 
     import history
+    import report_html
     with tempfile.TemporaryDirectory() as t:  # history: new/still-open/fixed/reopened across scans
         hp = Path(t) / "h.json"
         a1 = {**finding("semgrep", "xss", "high", "XSS"), "file": "a.ts", "line": 3, "status": "confirmed"}
@@ -1931,6 +2013,46 @@ def cmd_selftest(_):
         kept, fxk, _ = history.reconcile(one, [], "full", None, "2026-03-02", lambda r: False)
         assert not fxk and kept[0]["did"] == "SEC-01" and "id" not in kept[0] and kept[0]["carried"], kept
         assert history.reconcile(one, [], "full", None, "2026-03-02", lambda r: True, [dict(ai)])[:2] == ([], [])  # dismissed, not fixed
+
+        # a dismissal removes only the finding it is about, not another one with the same rule in the same file
+        real = {**ai, "title": "Read any order", "line": 10, "anchor": "aaa"}
+        h_one = history.snapshot({}, [real], [], {"security": 1}, 1, "2026-03-01")
+        def left(**k):
+            return [f["did"] for f in history.reconcile(h_one, [], "full", None, "2026-03-02", lambda r: False, [{**real, **k}])[0]]
+        assert left(title="Admin export", line=300, anchor="bbb") == ["SEC-01"] == left(title="Admin export", line=300, anchor=None)
+        assert left(line=300, anchor="bbb") == ["SEC-01"], "same title elsewhere in the file is another place"
+        assert left() == [] == left(title="Reworded", line=5) == left(anchor="bbb") == left(anchor=None)
+        def after_recheck(rec, **k):  # the check ran again on the file
+            return history.reconcile(history.snapshot({}, [rec], [], {"security": 1}, 1, "d"), [], "full", None, "d",
+                                     lambda r: True, [{**rec, **k}])[:2]
+        kept, fixed_ = after_recheck(real, line=300, anchor="bbb")
+        assert not fixed_ and kept[0]["held"] and kept[0]["did"] == "SEC-01", "unsure: neither removed nor Fixed"
+        for k in ({"title": "Reworded", "line": 5}, {"anchor": "bbb", "title": "Reworded"}, {}):
+            assert after_recheck(real, **k) == ([], []), k
+        assert after_recheck({**real, "anchor": None}, line=5) [1] == []
+
+        (Path(t) / "src/s.py").write_text('PW = "one"\n')
+        def shaped(text, line):
+            (Path(t) / "src/s.py").write_text(text)
+            f = {**finding("bandit", "B105", "low", "x", "src/s.py", line)}
+            add_anchors(t, [f])
+            return f.get("anchor")
+        assert shaped('PW = "one"\n', 1) == shaped('import os\nPW = "two"\n', 2) == history.anchor("PW =")
+        assert shaped('PW = "one"\nPW = "two"\n', 1) is None, "two lines of one shape: not identified"
+
+        # a carried finding follows its code; when the code is gone, no other lines are shown for it
+        (Path(t) / "src/m.ts").write_text("// a\n// b\ndb.query(q + input)\n")
+        def carried(**k):
+            f = {**ai, "file": "src/m.ts", "line": 1, "anchor": history.anchor("db.query(q + input)"), "carried": True, **k}
+            relocate(t, [f])
+            report_html.attach_evidence(t, [f])
+            return f
+        assert carried()["line"] == 3 and "db.query" in carried()["evidence"][0]["code"]
+        for gone in (carried(anchor=history.anchor("removed()")), carried(anchor=None), carried(file="src/none.ts")):
+            assert gone["moved_away"] and "evidence" not in gone, gone
+        secret = carried(source="bandit", rule="B105", anchor=None)
+        assert secret["moved_away"] and "evidence" not in secret
+        assert "no code is shown" in render(scan, {"summary": {}}, [{**carried(anchor=None), "did": "SEC-01", "hist_status": "open"}])
 
         # an AI finding without a real location is never Confirmed
         def located(**k):
