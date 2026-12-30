@@ -130,6 +130,12 @@ def detect(root):
                 stacks.add("node-api")
             if "react-native" in deps:
                 stacks.add("react-native")
+            if "nuxt" in deps:
+                stacks |= {"nuxt", "vue"}
+            elif "vue" in deps:
+                stacks.add("vue")
+            if "@angular/core" in deps:
+                stacks.add("angular")
         py_files = [f for f in files if f in {"pyproject.toml", "Pipfile", "setup.py", "setup.cfg"}
                     or (f.startswith("requirements") and f.endswith(".txt"))]
         if py_files:
@@ -350,6 +356,8 @@ TOOL_DESC = {
                  "privileged containers, containers running as root, dangerous Linux capabilities, open security "
                  "groups, public storage and unencrypted data.",
     "python-tools": "Installs the Python-based scanners the first time they are needed.",
+    "version-support": "Compares framework versions (Next.js, Node.js, Angular, Vue, Nuxt, NestJS, Django, Laravel, PHP) with their end-of-support dates.",
+    "code-health": "Looks for very large source files and a project with no tests.",
 }
 
 
@@ -383,6 +391,8 @@ SKIP_IMPACT = {
     "flutter-checks": "Flutter insecure storage, disabled TLS checks and weak crypto are not checked.",
     "native-config-checks": "Android manifest, network config, Info.plist and signing settings are not checked.",
     "mobile-resilience": "Root / jailbreak / tamper detection (OWASP Mobile M7) is not checked.",
+    "version-support": "Whether the frameworks still get security fixes is not checked.",
+    "code-health": "Very large files and missing tests are not checked.",
     "iac-checks": "Dockerfile, docker-compose and Terraform misconfigurations (privileged containers, "
                   "open security groups, public storage) are not checked.",
 }
@@ -525,6 +535,28 @@ def rel_path(f, root):
 
 # ---- scanner runs ---------------------------------------------------------
 
+def scan_health(root, projects, tools):
+    """Framework end of support (security) and basic code health (quality)."""
+    import health
+    rows, ended = health.support(root, projects)
+    code, out, _ = run(["git", "ls-files"], cwd=root)
+    files = out.splitlines() if code == 0 and out.strip() else []
+    if not files:  # no git: walk the folder
+        for d, dirs, names in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
+            files += [rel_path(Path(d, f), root) for f in names]
+    files = [f for f in files if not SKIP_DIRS & set(Path(f).parts[:-1])]
+    old = (datetime.date.today() - health.CHECKED_ON).days > 365
+    tools.append(tool("version-support", ".", "ran", f"{len(rows)} framework version(s); dates as of {health.CHECKED_ON}"
+                      + (" (over a year old: update the tool)" if old else ""), len(ended), support=rows))
+    found = [finding("version-support", x["rule"], x["severity"], x["title"], x["file"], None, x["detail"], x["fix"], "A06")
+             for x in ended]
+    quality = health.code_health(root, files)
+    tools.append(tool("code-health", ".", "ran", "file size and presence of tests", len(quality)))
+    return found + [finding("code-health", x["rule"], x["severity"], x["title"], x["file"], None, x["detail"], x["fix"],
+                            category="quality") for x in quality]
+
+
 def guarded(name, proj, tools, fn, *args):
     """Run one scanner; an unexpected crash becomes a 'failed' row so the other tools still run."""
     try:
@@ -543,8 +575,9 @@ def scan_wsv(root, proj, stacks, mode, tools, raw):
     if not (pdir / "node_modules").is_dir():
         # Installing would run the project's postinstall scripts - the reviewer decides, not this script.
         tools.append(tool("web-secure-verification", proj, "skipped",
-                          "node_modules missing - JS code checks skipped (dependency CVEs come from the "
-                          "lockfile via osv-scanner); install dependencies and re-run for full coverage"))
+                          "node_modules missing - JS code checks skipped; install dependencies and re-run for full coverage. "
+                          + ("Dependency CVEs are read from the lockfile by osv-scanner." if node_lockfile(root, proj)
+                             else "There is no lockfile, so dependency CVEs are NOT checked.")))
         return []
     skip = {"hydration", "bundle", "rsc-boundary"}  # React quality checks, not security - 75% of results on a big app
     if "next" not in stacks:
@@ -1030,7 +1063,7 @@ def cmd_scan(a):
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     is_git = run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=root)[0] == 0  # no commits = plain folder
-    if is_git:
+    if is_git and out.is_relative_to(root):  # reports kept elsewhere: nothing to hide, the project is not touched
         exclude_output(root)
     mode, base, changed, notes = a.mode, a.base, None, []
     if a.changed_from:  # caller decided what changed (e.g. a folder without git history)
@@ -1082,10 +1115,17 @@ def cmd_scan(a):
     if "sast" in want and mode != "deps" and changed is None:
         for d in mobile_roots(projects):
             found += guarded("mobile-resilience", d, tools, scan_resilience, root, d, changed, tools)
+    if want & {"sast", "sca"} and mode != "deps":
+        found += guarded("version-support", ".", tools, scan_health, root, projects, tools)
     npm_locks = sorted({lf for p in projects if "node" in p["stacks"] and not (root / p["path"] / "node_modules").is_dir()
                         for lf in [node_lockfile(root, p["path"])] if lf})
     if (stacks & OSV_STACKS or npm_locks) and "sca" in want:
         found += guarded("osv-scanner", ".", tools, scan_osv, root, tools, bool(stacks & OSV_STACKS), npm_locks)
+    if "sca" in want:
+        for p in projects:
+            if "node" in p["stacks"] and not (root / p["path"] / "node_modules").is_dir() and not node_lockfile(root, p["path"]):
+                tools.append(tool("osv-scanner", p["path"], "skipped",
+                                  "no lockfile and no node_modules - known CVEs in JS dependencies were NOT checked"))
     if mode != "deps":
         if "sast" in want and py_ready():
             found += guarded("semgrep", ".", tools, scan_semgrep, root, stacks, changed, tools)
@@ -1156,29 +1196,106 @@ def cmd_scan(a):
 
 # Wording and detail a verdict may add to a finding (the report shows each one when present).
 REVIEW_FIELDS = ("title", "fix", "trace", "exploit", "who", "effort", "confidence", "risk_type", "why", "verify",
-                 "before", "after", "others", "topic")
+                 "before", "after", "others", "topic", "owasp2025", "api", "llm")
+
+
+STATUSES = ("confirmed", "suspicion", "false-positive", "unverified")
+# Fields that must be one plain value; a model may answer with a list or a number
+_SCALARS = ("rule", "title", "file", "detail", "fix", "owasp", "owasp2025", "api", "llm", "mobile", "cwe", "effort",
+            "topic", "who", "category", "note", "trace", "exploit")
+
+
+def status_word(value):
+    """One of STATUSES. A word this tool does not know is "unverified", which --fail-on still counts."""
+    word = re.sub(r"[\s_]+", "-", str(value or "").strip().lower())
+    word = {"true-positive": "confirmed", "confirm": "confirmed", "false": "false-positive", "fp": "false-positive",
+            "suspected": "suspicion", "suspicious": "suspicion"}.get(word, word)
+    return word if word in STATUSES else "unverified"
+
+
+_SEVERITY_IN_TEXT = (("critical", r"critical|severe|blocker"), ("high", r"high"), ("medium", r"medium|moderate"),
+                     ("low", r"\blow\b"), ("info", r"\binfo"))  # worst first: "critical/high" is critical
+
+
+def known_severity(value):
+    """The severity named anywhere in a model's words, or None."""
+    text = str(value or "").lower()
+    return next((word for word, rx in _SEVERITY_IN_TEXT if re.search(rx, text)), None)
+
+
+def severity_word(value, default="medium", unknown="high"):
+    """`default` when nothing was said; `unknown` for a word this tool does not know, so it is never played down."""
+    return known_severity(value) or (unknown if value else default)
+
+
+_TEXT_FIELDS = ("title", "detail", "fix", "note")
+
+
+def plain(value):
+    """The record with every _SCALARS field as text or None."""
+    out = dict(value)
+    for k in _SCALARS:
+        if k in out and out[k] is not None:
+            v = out[k][0] if isinstance(out[k], list) and out[k] else out[k]
+            out[k] = v if isinstance(v, str) else str(v) if isinstance(v, (int, float)) else None
+        if k in _TEXT_FIELDS and k in out and out[k] is None:
+            out[k] = ""
+    return out
+
+
+def tidy(review):
+    """A model's review with every part in the shape the rest of the tool expects. Unknown keys are kept."""
+    if not isinstance(review, dict):
+        return {}
+    out = dict(review)
+    items = lambda k: out[k] if isinstance(out.get(k), list) else []
+    if "added" in out:
+        out["added"] = [plain(x) for x in items("added") if isinstance(x, dict)]
+        for a in out["added"]:
+            if "id" in a:
+                a["id"] = str(a["id"][0] if isinstance(a["id"], list) and a["id"] else a["id"])
+    for k in ("verdicts", "rules"):
+        if k in out:
+            got = out[k] if isinstance(out[k], dict) else {}
+            out[k] = {i: plain(v) for i, v in got.items() if isinstance(v, dict)}
+    if "routes" in out:
+        out["routes"] = [{k: v if isinstance(v, (str, int, type(None))) else str(v) for k, v in r.items()}
+                         for r in items("routes") if isinstance(r, dict)]
+    if "reviewed" in out:
+        out["reviewed"] = [f for f in items("reviewed") if isinstance(f, str)]
+    if "summary" in out and not isinstance(out["summary"], dict):
+        out["summary"] = {"executive": out["summary"]} if isinstance(out["summary"], str) else {}
+    for k in ("strengths", "context", "chains", "manual_checks", "roadmap", "top_risks", "legal"):
+        if k in out:
+            out[k] = items(k)
+    return out
 
 
 def merge(scan, review):
-    verdicts, rules = review.get("verdicts", {}), review.get("rules", {})
+    review = tidy(review)
+    obj = lambda v: v if isinstance(v, dict) else {}
+    verdicts, rules = obj(review.get("verdicts")), obj(review.get("rules"))
     findings = []
-    added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x}
-             for n, x in enumerate(review.get("added", []), 1)]
+    rows = review.get("added") if isinstance(review.get("added"), list) else []
+    added = [{"id": f"A{n:03d}", "status": "confirmed", **finding("ai", "", "medium", ""), **x,
+              "severity": severity_word(x.get("severity"))} for n, x in enumerate(rows, 1)]
     for f in added:  # the model may write the line as "12" or "12-20"
         n = re.match(r"\s*(\d+)", str(f.get("line") or ""))
         f["line"] = int(n[1]) if n else None
     for f in scan["findings"] + added:
-        v = verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}") or {}
-        f = {**f, "status": v.get("status", f.get("status", "unverified")), "note": v.get("note", f.get("note", ""))}
-        if v.get("severity") in SEVERITIES:
-            f["severity"] = v["severity"]
-        f.update({k: v[k] for k in REVIEW_FIELDS if v.get(k)})  # readable wording for raw scanner output
+        v = plain(obj(verdicts.get(f.get("id")) or rules.get(f"{f['source']}:{f['rule']}")))
+        f = {**f, "status": status_word(v.get("status") or f.get("status")), "note": v.get("note") or f.get("note") or ""}
+        now = severity_word(f.get("severity"))
+        f["severity"] = severity_word(v.get("severity"), now, now)  # "unchanged" and the like change nothing
+        f["title"] = f.get("title") or "Untitled finding"
+        f["category"], f["rule"] = f.get("category") or "security", f.get("rule") or ""
+        f.update(plain({k: v[k] for k in REVIEW_FIELDS if v.get(k)}))  # readable wording for raw scanner output
         findings.append(f)
     findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f.get("file") or "", f.get("line") or 0))
     return findings
 
 
-SERVER_STACKS = {"node-api", "next", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
+SERVER_STACKS = {"node-api", "next", "nuxt", "django", "flask", "fastapi", "php", "jvm"}  # stacks that expose routes
 
 
 # AI review areas (scan.py --focus), with the names the report shows.
@@ -1188,10 +1305,11 @@ _ALL = set(FOCUS_AREAS)
 # Category -> (AI areas that must all be reviewed, scanners that check it on their own). An empty first set means
 # the AI review does not check it (known CVEs); an empty second set means scanners cannot.
 COVERAGE = {
-    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep"}), "A03": ({"data"}, {"semgrep"}),
-    "A04": (_ALL, set()), "A05": ({"keys"}, {"semgrep", "iac-checks"}),
-    "A06": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A07": ({"authn"}, set()),
-    "A08": (_ALL, set()), "A09": ({"confidentiality"}, set()), "A10": ({"endpoint"}, set()),
+    # web rows are OWASP Top 10:2025 ids (standards.py), M rows are Mobile Top 10
+    "A01": ({"authz", "endpoint"}, set()), "A02": ({"keys"}, {"semgrep", "iac-checks"}),
+    "A03": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}), "A04": ({"keys"}, {"semgrep"}),
+    "A05": ({"data"}, {"semgrep"}), "A06": (_ALL, set()), "A07": ({"authn"}, set()), "A08": (_ALL, set()),
+    "A09": ({"confidentiality"}, set()), "A10": (_ALL, set()),
     "M1": ({"authn", "keys"}, set()), "M2": (set(), {"osv-scanner", "pip-audit", "web-secure-verification"}),
     "M3": ({"authn", "authz"}, set()), "M4": ({"data"}, set()),
     "M5": ({"endpoint", "data"}, {"flutter-checks", "native-config-checks"}), "M6": ({"confidentiality"}, set()),
@@ -1223,6 +1341,8 @@ def check_state(cat, meta, tools, review):
             gaps.append("the AI review did not cover " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in areas - focus))
         if unread:
             gaps.append(f"{unread} source file(s) were not read")
+        if meta.get("tooBig"):
+            gaps.append(f"{len(meta['tooBig'])} source file(s) were too large to read")
         if cat in ("A01", "M3") and no_route_list(meta, review):
             gaps.append("there is no list of routes and their login checks")
         if not gaps:
@@ -1243,6 +1363,14 @@ def no_route_list(meta, review):
     return bool(meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"))
 
 
+def too_big_note(meta):
+    big = meta.get("tooBig") or []
+    if not big:
+        return []
+    return [f"{len(big)} source file(s) of 200 KB or more were not read by the AI review: {', '.join(big[:10])}"
+            f"{' ...' if len(big) > 10 else ''}. Check them by hand."]
+
+
 def limited_review(meta, review):
     """Plain-English list of what the AI review was told to leave out or did not reach; empty for a complete one."""
     if not review:
@@ -1254,14 +1382,15 @@ def limited_review(meta, review):
                    + ". Not reviewed: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a not in focus) + ".")
     if unread:
         out.append(f"The AI review did not read {unread} source file(s). The next scan reads them first.")
-    return out
+    return out + too_big_note(meta)
 
 
 def coverage_gaps(meta, review):
     """Why a clean-looking report must not be read as 'secure': what the review did not cover."""
     if not review:
         return ["AI code review did not run, so this report is automated rules only. Access control, IDOR, CSRF, session and SSRF "
-                "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'."]
+                "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'.",
+                *too_big_note(meta)]
     gaps = limited_review(meta, review)
     if no_route_list(meta, review):
         gaps.append("The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
@@ -1269,12 +1398,30 @@ def coverage_gaps(meta, review):
     return gaps
 
 
+RATINGS = (("critical", "Critical"), ("high", "High"), ("medium", "Moderate"), ("low", "Low"))
+
+
 def rating(shown, reviewed=True):
-    sec = [f for f in shown if f.get("category", "security") == "security" and f["status"] == "confirmed"]
-    for sev, label in (("critical", "Critical"), ("high", "High"), ("medium", "Moderate"), ("low", "Low")):
-        if any(f["severity"] == sev for f in sec):
+    """Overall risk: the worst confirmed security problem. A Critical or High compliance problem raises it too."""
+    for sev, label in RATINGS:
+        if any(f["severity"] == sev and f["status"] == "confirmed"
+               and (f.get("category", "security") == "security"
+                    or (f.get("category") == "compliance" and sev in ("critical", "high"))) for f in shown):
             return label
     return "No confirmed issues" if reviewed else "Not assessed"
+
+
+def compliance_rating(shown, gaps, assessed):
+    """Worst confirmed compliance finding, else what the compliance checks saw. Never says "compliant"."""
+    rows = [f for f in shown if f.get("category") == "compliance" and f["status"] != "false-positive"]
+    for sev, label in RATINGS:
+        if any(f["severity"] == sev and f["status"] == "confirmed" for f in rows):
+            return label
+    if gaps:
+        return f"{gaps} gap(s)"
+    if rows:
+        return "Needs checking"
+    return "No gaps seen in code" if assessed else "Not assessed"
 
 
 def logo_uri():
@@ -1307,8 +1454,19 @@ def render(scan, review, findings, fixed=None, scan_number=1):
 # Words that name a secret rather than being one. Redacting them blanks ordinary report text
 # ("Possible hardcoded [redacted]"), and a value that is just the word "password" gives nothing away.
 GENERIC_WORDS = {"password", "passwd", "pass", "secret", "token", "key", "apikey", "api_key", "username",
-                 "credential", "credentials", "changeme", "example", "placeholder"}
+                 "credential", "credentials", "changeme", "example", "placeholder",
+                 # role and account names: quoted beside a password, and hiding them would garble the whole report
+                 "admin", "administrator", "user", "guest"}
 SECRET_HINT = re.compile(r"secret|password|passwd|credential|api.?key|private.?key|hard.?code|B10[567]", re.I)
+
+
+# A media type or an encoding name on the same line is text of the code, not a secret
+_FORMAT_WORD = re.compile(r"(?i)^(?:(?:application|text|image|audio|video|font|multipart)/[\w.+\-]+|utf-?8|ascii|bearer|basic)$")
+
+
+def not_in_names(secrets, names):
+    """Drop values that are part of a project or branch name: it is printed anyway, and blanking it breaks links."""
+    return {s for s in secrets if not any(s.lower() in str(n).lower() for n in names if n)}
 
 
 def secret_literals(root, findings):
@@ -1326,7 +1484,7 @@ def secret_literals(root, findings):
         # routes, paths and prose, so the report stays readable.
         line = re.sub(r"""\[\s*["'][^"']*["']\s*\]|["'][^"']*["']\s*(?:=>|:(?!:))""", "", line)
         values |= {v for v in re.findall(r"""["'`]([^"'`\s]{3,})["'`]""", line)
-                   if not v.startswith(("/", ".", "http")) and v.lower() not in GENERIC_WORDS}
+                   if not v.startswith(("/", ".", "http")) and v.lower() not in GENERIC_WORDS and not _FORMAT_WORD.match(v)}
     return values
 
 
@@ -1357,6 +1515,8 @@ _TOKEN_FORMATS = re.compile(
     r"(?<=(?i:bearer) )(?=[\w.~+/|\-]{0,200}\d|[\w.~+/|\-]{0,200}[a-z][\w.~+/|\-]{0,200}[A-Z]|[\w.~+/|\-]{16})[\w.~+/|\-]{8,}={0,2}|"
     r"(?<=(?i:basic) )(?=[A-Za-z0-9+/]{0,200}[\d=]|[A-Za-z0-9+/]{0,200}[a-z][A-Za-z0-9+/]{0,200}[A-Z]|[A-Za-z0-9+/]{16})[A-Za-z0-9+/]{8,}={0,2}|"
     r"(?<=://)[^\s:/@\"']{0,100}:[^\s/@\"']{1,200}(?=@)|^[\s\"']*[A-Za-z0-9+/]{40,}={0,2}[\s\"',;+]*$", re.M)
+# The same without the last rule (a long line of base64), which in a finished page would also match long paths
+TOKEN_ONLY = re.compile(_TOKEN_FORMATS.pattern.rsplit("|^", 1)[0], re.M)
 # A reference to a secret, not a secret: ${DB_PASSWORD}, $TOKEN, {{ secret }}, <your-token>, true, 3600
 _REFERENCE = re.compile(r"""(?i)^(?:\$|\{\{|<|%|!|&|\*|\||>|process\.env|os\.environ|env\(|true\b|false\b|null\b|none\b|\d{1,6}$)""")
 
@@ -1477,9 +1637,11 @@ def check_locations(root, findings):
     if not Path(root).is_dir():
         return
     for f in findings:
-        if f.get("source") != "ai" or f["status"] != "confirmed" or f.get("category", "security") != "security":
+        category = f.get("category", "security")
+        if f.get("source") != "ai" or f["status"] != "confirmed" or category not in ("security", "compliance"):
             continue
-        serious = f["severity"] in ("critical", "high")
+        # a compliance gap such as "no privacy policy" has no file or line to point to
+        serious = f["severity"] in ("critical", "high") and category == "security"
         if not f.get("file"):
             problem = "The review gave no file for it." if serious else None
         elif not f.get("line"):
@@ -1553,15 +1715,18 @@ def source_line(root, file, line):
 def cmd_report(a):
     d = Path(a.dir).resolve()
     scan = json.loads((d / "scan.json").read_text())
-    review = json.loads((d / "review.json").read_text()) if (d / "review.json").exists() else {}
+    review = tidy(json.loads((d / "review.json").read_text())) if (d / "review.json").exists() else {}
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
+    # the project's own name and branch are on the cover: redacting them would blank ordinary text
+    secrets = not_in_names(secrets, [Path(scan["meta"]["root"]).name, scan["meta"].get("branch")])
     check_locations(scan["meta"]["root"], merged)
     add_anchors(scan["meta"]["root"], merged)
     review = redact(review, secrets)
     import report_html
     import history
-    fixed, scan_number = [], 1
+    fixed, scan_number, snapshot = [], 1, None
+    scan["meta"]["created"] = scan["meta"]["date"]
     if a.history:
         hist = history.load(a.history)
         today = scan["meta"]["date"][:10]
@@ -1572,24 +1737,44 @@ def cmd_report(a):
         relocate(scan["meta"]["root"], combined)
         merged = combined + [f for f in merged if f["status"] == "false-positive"]
         scan_number = hist.get("scans", 0) + 1
-        history.save(a.history, history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today))
+        # histories written before dates were kept: the oldest finding says when the first scan was
+        seen = [r["first_seen"] for r in hist.get("findings", {}).values() if r.get("first_seen")]
+        scan["meta"]["created"] = hist.get("created") or min(seen, default=today)
+        snapshot = {**history.snapshot(hist.get("findings", {}), combined, fixed, counters, scan_number, today),
+                    "created": scan["meta"]["created"]}
     report_html.attach_evidence(scan["meta"]["root"], merged, mask=mask_secrets)  # flagged source lines, secrets masked
     # scanners and the review quote code in any text field; history (saved above) keeps the original for matching
     findings = redact([mask_all({k: v for k, v in f.items() if k != "evidence"}) | {k: f[k] for k in ("evidence",) if k in f}
                        for f in merged], secrets)
     fixed = redact(mask_all(fixed), secrets)
     review = mask_all(review)
-    (d / "report.html").write_text(render(scan, review, findings, fixed, scan_number), encoding="utf-8")
-    shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
-             and f.get("category", "security") == "security"]
+    page = render(scan, review, findings, fixed, scan_number)
+    import verify_report
+    page, blanked = verify_report.scrub(page, secrets, TOKEN_ONLY)  # never hand out a report that shows a secret
+    problems = verify_report.check(page, findings, scan["meta"]["root"], mask_secrets)
+    if blanked:
+        problems.insert(0, f"{blanked} piece(s) of text that looked like a secret were blanked out; check that nothing else reads wrong")
+    if problems:
+        note = "<div class='warn'><strong>Draft: the automatic check failed.</strong> " + html.escape("; ".join(problems)) + ".</div>"
+        page = page.replace('<main id="main">', '<main id="main">' + note, 1)
+        for p in problems:
+            print(f"WARNING: report check: {p}")
+    (d / "report.html").write_text(page, encoding="utf-8")
+    if snapshot:  # only now: a scan without a report must not count
+        history.save(a.history, snapshot)
+    shown = sorted((f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")),
+                   key=lambda f: f.get("category", "security") != "security")  # security first
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
-    print(f"GDPR: {report_html.gdpr_status(review.get('gdpr'))[0]}")
+    head, gaps, assessed = report_html.compliance_status(review)
+    print(f"compliance: {compliance_rating(findings, gaps, assessed)}\ncompliance checks: {head}")
     for g in coverage_gaps(scan["meta"], review):
         print(f"WARNING: {g}")
     for f in shown[:60]:
         loc = f"{f['file']}:{f['line']}" if f.get("file") and f.get("line") else (f.get("file") or "whole project (no single file)")
         tag = "" if f["status"] == "confirmed" else f" ({f['status']})"
-        print(f"[{f['severity'].upper()}]{tag} {loc} - {f['title']} - {f.get('fix') or ''}"[:300])
+        tag += "" if f.get("category", "security") == "security" else f" ({f['category']})"
+        line = f"[{f['severity'].upper()}]{tag} {loc} - {f['title']} - {f.get('fix') or ''}"
+        print(verify_report.blank(line, secrets, TOKEN_ONLY)[0][:300])
     if len(shown) > 60:
         print(f"... {len(shown) - 60} more in the report")
 
@@ -1844,27 +2029,142 @@ def cmd_selftest(_):
     state = lambda cat, tools, rv, **m: check_state(cat, {**m0, **m}, tools, rv)[0]
     secrets_only, sg = [tool("gitleaks", ".", "ran")], tool("semgrep", ".", "ran")
     assert {state(k, secrets_only, {}) for k in OWASP} == {"NOT CHECKED"}
-    assert state("A03", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
-    assert state("A05", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
-    assert state("A05", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
+    assert state("A05", [sg], {}) == "PASS" and state("A01", [sg], {}) == "NOT CHECKED"
+    assert state("A02", [sg, tool("iac-checks", ".", "skipped", na=True)], {}) == "PASS"  # no Dockerfile is not a gap
+    assert state("A02", [sg, tool("iac-checks", ".", "failed")], {}) == "PARTLY CHECKED"
     full_rv = {"routes": [{"path": "/"}]}
-    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A06"}, "the AI review does not check known CVEs"
+    assert {k for k in OWASP if state(k, [], full_rv) != "PASS"} == {"A03"}, "the AI review does not check known CVEs"
     assert state("A01", [], {"summary": {}}) == "PARTLY CHECKED"  # no route list: access control is not a pass
     quick = {"ai": {"focus": ["authz", "data", "keys"], "unread": 0}}
     assert state("A07", [], full_rv, **quick) == "NOT CHECKED" and state("A01", [], full_rv, **quick) == "PARTLY CHECKED"
-    assert state("A03", [], full_rv, **quick) == "PASS"
-    assert state("A03", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
+    assert state("A05", [], full_rv, **quick) == "PASS"
+    assert state("A05", [], full_rv, ai={"unread": 7}) == "PARTLY CHECKED"
     page_q = render({**scan, "findings": [], "meta": {**m0, **quick}}, full_rv, [])
     assert "Not reviewed: Authentication, Endpoints, Confidentiality" in page_q and "This was a limited review" in page_q
     assert "This was a limited review" not in render({**scan, "findings": [], "meta": m0}, full_rv, [])
     assert "NOT checked" in grouped and "Only the AI review can check this" in grouped
     assert "Coverage warning" in grouped and "Overall risk: Not assessed" in render(scan, {}, [])  # no review: never "No confirmed issues"
     assert "Overall risk: No confirmed issues" in render(scan, {"summary": {}}, []) and "Coverage warning" not in render({**scan, "meta": {**scan["meta"], "stacks": ["python"]}}, {"summary": {}}, [])
-    gd = {"business": "Online pharmacy", "applies": "yes", "regions": [{"name": "EU", "evidence": "de.json"}],
-          "personal_data": ["<email>"], "checks": [{"id": "G1", "status": "fail", "title": "Consent", "evidence": "a.js:1"}, "junk"]}
-    page = render(scan, {"gdpr": gd}, [])
-    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "GDPR compliance" in page
-    assert "Not assessed" in render(scan, {}, []) and "no gaps visible" in render(scan, {"gdpr": {"checks": [{"status": "pass"}]}}, [])
+    import business, compliance
+    prof = business.build({"product": {"value": "Online pharmacy", "status": "known"},
+                           "countries": [{"name": "Germany", "status": "known", "evidence": "de.json"}],
+                           "data": ["<email>"], "signals": {"payments": {"value": True, "status": "assumed"}}})
+    rules, skipped = compliance.select(prof)
+    assert [(r["id"], r["state"]) for r in rules][:2] == [("gdpr", "Applies"), ("pci", "Likely")] and skipped, rules
+    ids = lambda profile: [r["id"] for r in compliance.select(profile)[0]]
+    assert ids(business.build({}))[0] == "gdpr" and compliance.select(business.build({}))[0][0]["state"] == "Please confirm"
+    given = business.build({"signals": {"payments": {"value": True, "status": "known"}}},
+                           [("project file", {"payments": False, "countries": "India, Jordan"})])
+    assert {"dpdp", "cert-in", "jordan", "pci"} <= set(ids(given)) and given["signals"]["payments"]["value"] is True, given
+    assert business.build("junk")["countries"] == [] and business.answer("live", "maybe") is None
+    cp = {"checks": [{"id": "P1", "status": "fail", "evidence": "a.js:1"}, "junk", {"id": "GDPR1", "status": "odd"}]}
+    rows = compliance.results(prof, cp)
+    assert len(rows) == len(compliance.check_list(rules)) and {r["status"] for r in rows} == {"fail", "not-verified"}
+    page = render(scan, {"profile": prof, "compliance": cp}, [])
+    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "PCI DSS v4.0.1" in page
+    assert "not legal advice" in page and "is compliant" not in page
+    assert "Not assessed" in render(scan, {}, [])
+    assert "no gaps visible" in render(scan, {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}]}}, [])
+    import health
+    assert health.version_of("Next.js", "^14.2.1") == "14" and health.version_of("Django", "==4.2.3") == "4.2"
+    assert health.version_of("Node.js", ">=18") is None and health.version_of("Next.js", "14 || 15") is None
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        (d / "package.json").write_text('{"dependencies":{"next":"^14.0.0","vue":"^3.4.0","@angular/core":"~20.0.0"},"engines":{"node":">=18"}}')
+        rows, ended = health.support(d, [{"path": "."}], datetime.date(2026, 11, 1))
+        got = {r["framework"]: r["status"] for r in rows}
+        assert got == {"Next.js": "ended", "Vue": "unknown", "Angular": "ending", "Node.js": "unknown"}, got
+        assert {e["rule"] for e in ended} == {"nextjs-14", "angular-20"}, ended
+        assert set(detect(d)[0]["stacks"]) >= {"next", "vue", "angular"}
+        for i in range(20):
+            (d / f"m{i}.js").write_text("x\n")
+        (d / "huge.js").write_text("x\n" * 1200)
+        names = [f"m{i}.js" for i in range(20)] + ["huge.js"]
+        assert [f["rule"] for f in health.code_health(d, names)] == ["very-large-files", "no-tests"]
+        assert [f["rule"] for f in health.code_health(d, names + ["tests/a.js"])] == ["very-large-files"]
+    import standards
+    assert [standards.web({"owasp": o}) for o in ("A01", "A02", "A03", "A05", "A06", "A10")] == ["A01", "A04", "A05", "A02", "A03", "A01"]
+    assert standards.web({"owasp": "A05", "cwe": "CWE-209"}) == "A10" and standards.web({}) is None
+    assert standards.api({"cwe": "CWE-639"}) == "API1" and standards.api({"api": "API99"}) is None
+    f3 = {**finding("ai", "x", "high", "T", "a.js", 1, owasp="A03", cwe="CWE-89"), "status": "confirmed", "llm": "LLM01"}
+    page3 = render({**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}, {"summary": {}}, [f3])
+    assert "A05 Injection" in page3 and "API Security Top 10" in page3 and "LLM01 Prompt Injection" in page3 and "2021" not in page3
+    import verify_report
+    f4 = {**finding("ai", "x", "low", "T", "a.js", 1), "status": "confirmed", "did": "SEC-01", "evidence": [{"loc": "a.js:1", "code": "x = 1"}]}
+    good = "<a href='#f-SEC-01'>s</a><details id='f-SEC-01'></details>This report records <strong>1 findings"
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "a.js").write_text("x = 1\n")
+        run4 = lambda page, f=f4: verify_report.check(page, [f], t, mask_secrets)
+        assert run4(good) == []
+        assert "lead nowhere" in run4(good + "<a href='#gone'>g</a>")[0]
+        assert "counts" in run4(good.replace("1 findings", "2 findings"))[0]
+        assert "no longer match" in run4(good, {**f4, "evidence": [{"loc": "a.js:1", "code": "y = 2"}]})[0]
+    scrub = lambda page, secrets=(): verify_report.scrub(page, secrets, TOKEN_ONLY)
+    assert scrub("<p>pa55-word-9</p><a title='pa55-word-9'>x</a>", ["pa55-word-9"]) == ("<p>[redacted]</p><a title='[redacted]'>x</a>", 2)
+    assert scrub("<p> password </p>", ["password"])[1] == 0
+    assert "ghp_" not in scrub(f"<td>ghp_{'a1' * 15}</td>")[0]
+    for harmless in ("<td>://localhost:3000&quot;&gt;@admin</td>", f"<td>{'src/components/' * 4}index</td>",
+                     "<style>.a{b:c}</style><img src='data:image/png;base64,AKIAABCDEFGHIJKLMNOP'>"):
+        assert scrub(harmless) == (harmless, 0), harmless
+    # status and severity words from a model never hide a finding from --fail-on
+    odd = merge({"findings": []}, {"added": ["junk", {"title": "t", "status": "True Positive", "severity": "Critical",
+                                                     "owasp": ["A01"], "effort": 2, "api": {"x": 1}},
+                                             {"title": "u", "status": "maybe", "severity": "moderate"}],
+                                   "verdicts": [], "rules": "x"})
+    assert [(f["status"], f["severity"]) for f in odd] == [("confirmed", "critical"), ("unverified", "medium")], odd
+    assert odd[0]["owasp"] == "A01" and odd[0]["effort"] == "2" and odd[0]["api"] is None
+    assert standards.web({"owasp2025": ["A01"]}) is None and standards.api({"api": ["API1"]}) is None
+    # compliance: any reasonable shape is read, and an unreadable one is "not assessed", never "no gaps"
+    assert compliance.answers({"checks": {"p1": "FAIL"}})["P1"]["status"] == "fail"
+    for bad in (None, {"checks": ["junk"]}, {"checks": [{"id": "P1"}]}, {"checks": "FAIL"}):
+        assert compliance.answers(bad) == {}, bad
+    assert compliance.results(business.build({}), {"checks": [{"id": "nope", "status": "pass"}]}) == []
+    rules = lambda *names, **sig: {r["id"] for r in compliance.select(business.build(
+        {"countries": [{"name": n, "status": "known"} for n in names], "signals": {k: {"value": v} for k, v in sig.items()}}))[0]}
+    assert "gdpr" in rules("UK", ai=True) and "eu-ai" not in rules("UK", ai=True)
+    assert {"gdpr", "eu-ai"} <= rules("The Netherlands", ai=True) and {"gdpr", "eu-ai"} <= rules("EU/EEA", ai=True)
+    assert "saudi" in rules("Kingdom of Saudi Arabia") and "uae" in rules("Dubai") and "gdpr" in rules("Northern Ireland")
+    for word, want in (("critical (CVSS 9.8)", "critical"), ("CRITICAL/HIGH", "critical"), ("Very High", "high"),
+                       (["critical"], "critical"), ("Blocker", "critical"), ("P0", "high"), ("", "medium")):
+        assert merge({"findings": []}, {"added": [{"title": "t", "severity": word}]})[0]["severity"] == want, word
+    scanned = {"findings": [{**finding("semgrep", "r", "critical", "t"), "id": "F001"}]}
+    assert merge(scanned, {"verdicts": {"F001": {"status": "confirmed", "severity": "unchanged"}}})[0]["severity"] == "critical"
+    messy = tidy({"added": ["junk", {"title": {"a": 1}, "detail": None, "file": ["a.js"], "id": ["A001"]}],
+                  "verdicts": [1], "reviewed": [{"x": 1}, "a.js"], "summary": "text", "routes": [{"path": ["/"]}], "keep": 1})
+    assert messy == {"added": [{"title": "", "detail": "", "file": "a.js", "id": "A001"}], "verdicts": {}, "reviewed": ["a.js"],
+                     "summary": {"executive": "text"}, "routes": [{"path": "['/']"}], "keep": 1}, messy
+    assert not_in_names({"acme-shop", "Zq81-word"}, ["acme-shop-api", None]) == {"Zq81-word"}
+    assert scrub("<p data-text='app_hunter22xy'>x</p>", ["Hunter22Xy"]) == ("<p data-text='app_[redacted]'>x</p>", 1)
+    assert compliance.answers({"checks": {"P1": "missing"}})["P1"]["status"] == "fail"
+    assert {"gdpr", "eu-ai"} <= rules("Germany and France", ai=True) and "gdpr" in rules("European Economic Area")
+    assert "gdpr" in rules("Republic of Ireland") and compliance.split_names("Trinidad and Tobago") == ["Trinidad and Tobago"]
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "package.json").write_text('{"dependencies": {"vue": "^2.6.14"}}')
+        Path(t, "composer.json").write_text('{"require": {"php": "^8.1"}}')
+        Path(t, "requirements.txt").write_text("Django~=3.2\n")
+        rows = {r["framework"]: r["status"] for r in health.support(Path(t), [{"path": "."}])[0]}
+        assert rows == {"Vue": "ended", "PHP": "unknown", "Django": "ended"}, rows
+    for framework, spec, line in (("PHP", "^8.1", None), ("PHP", "~8.1", None), ("Django", "~=5.0", None), ("Django", "~=4.2.1", "4.2"),
+                                  ("Vue", "^2.6.14", None), ("Vue", "~2.6.14", "2.6"), ("Django", "==4.2", "4.2"), ("Angular", "~20.0.0", "20")):
+        assert health.version_of(framework, spec) == line, (framework, spec)
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, "package.json").write_text('{"engines": "node 18", "dependencies": ["x"]}')
+        assert health.declared(Path(t), ".") == []
+    kept = render({**scan, "tools": [], "findings": []}, {"summary": {}}, [], None, 3)
+    assert "<dt>Version</dt><dd>3</dd>" in kept and "<dt>Created</dt>" in kept and "Poppins" not in kept and "Risk context" not in kept
+    assert _fmt_date("2026-12-30") == "30/12/2026" and _fmt_date("2026-12-30T13:05") == "30/12/2026 01:05 PM"
+    assert secret_literals_for("VALUES('a@b.test','admin123','admin')") >= {"admin123"}
+    assert "admin" not in secret_literals_for("password = 'admin'")
+    assert secret_literals_for('{"Content-Type": "application/json", "key": "hunter2pass"}') == {"hunter2pass"}
+    assert redact("sends application/json", secret_literals_for("k = 'hunter2pass'; t = 'text/html'")) == "sends application/json"
+    law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
+    assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
+    assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"
+    assert compliance_rating([law("medium")], 0, True) == "Moderate" and compliance_rating([], 2, True) == "2 gap(s)"
+    assert compliance_rating([], 0, False) == "Not assessed" and compliance_rating([], 0, True) == "No gaps seen in code"
+    big = {**scan["meta"], "tooBig": ["a.js"]}
+    assert check_state("A05", big, [], {"summary": {}})[0] == "PARTLY CHECKED"
+    assert any("200 KB" in g for g in coverage_gaps(big, {"summary": {}})) and any("200 KB" in g for g in coverage_gaps(big, {}))
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
     assert "route inventory" in render(srv, {"summary": {}}, []) and "route inventory" not in render(srv, {"routes": [{"method": "GET", "path": "/", "auth": "none"}]}, [])
     assert not coverage_gaps({**srv["meta"], "mode": "deps"}, {"summary": {}})
@@ -1937,8 +2237,8 @@ def cmd_selftest(_):
         leak = f"const password = '{fake}'"
         Path(t, "scan.json").write_text(json.dumps({"meta": {**scan["meta"], "root": t}, "tools": [], "findings": []}))
         Path(t, "review.json").write_text(json.dumps({
-            "gdpr": {"business": leak, "checks": [{"id": "G1", "status": "fail", "title": "T", "evidence": leak},
-                                                  {"id": "G2", "status": "fail", "title": "U", "evidence": f"compose sets DB_PASS={fake}"}]},
+            "profile": {"product": {"value": leak}}, "compliance": {"checks": [{"id": "P1", "status": "fail", "evidence": leak},
+                                                  {"id": "P2", "status": "fail", "evidence": f"compose sets DB_PASS={fake}"}]},
             "summary": {"executive": leak}, "strengths": [leak], "manual_checks": [leak],
             "top_risks": [{"title": "R", "text": leak, "ids": ["A001"]}],
             "added": [{"rule": "r", "severity": "high", "title": leak, "file": "a.js", "line": 1, "trace": leak,
@@ -2033,10 +2333,10 @@ def cmd_selftest(_):
         assert not again({**ai, "file": "never-existed.ts"}, []) and again({**ai, "file": "never-existed.ts"}, [], read)
         assert not again({**leak, "file": "deleted.ts"}, [])
         wide = {**ai, "file": None}  # no file: Fixed only after a complete review of the whole project
-        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}) and not again(wide, [])
+        assert again(wide, [], read) and again(wide, [], read, ai={"focus": sorted(_ALL | {"compliance"})}) and not again(wide, [])
         assert not again(wide, [], read, mode="diff", changedFiles=["src/o.ts"])
         assert not again(wide, [], read, ai={"focus": ["data"]}) and not again(wide, [], read, ai={"unread": 3})
-        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"gdpr"})}), "an extra area does not make a review narrower"
+        assert again(ai, [], read, ai={"focus": sorted(_ALL | {"compliance"})}), "an extra area does not make a review narrower"
         wsv = {**ai, "source": "web-secure-verification", "rule": "nextjs:x"}
         assert not again(wsv, [tool("web-secure-verification", ".", "ran", skipped_rules=["nextjs"])])
         assert not again(wsv, [tool("web-secure-verification", ".", "ran"), tool("web-secure-verification", "src", "skipped")])
@@ -2120,7 +2420,7 @@ def cmd_selftest(_):
 
 def _fmt_date(d):
     try:
-        return datetime.datetime.fromisoformat(d).strftime("%d/%m/%Y %I:%M %p")
+        return datetime.datetime.fromisoformat(d).strftime("%d/%m/%Y %I:%M %p" if len(d) > 10 else "%d/%m/%Y")
     except (ValueError, TypeError):
         return d
 

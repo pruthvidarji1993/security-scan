@@ -109,7 +109,10 @@ fi
 
 # run.sh always scans one project: add "." when only flags (e.g. --no-open) are given,
 # so it can never fall through to the scheduled scan of every configured repo.
-args=("$@"); has_path=0
-for a in "$@"; do case "$a" in -*) ;; *) has_path=1 ;; esac; done
+args=("$@"); has_path=0; value=0
+for a in "$@"; do
+  if [ "$value" = 1 ]; then value=0; continue; fi   # the value of the option before it, not a path
+  case "$a" in --model|--types|--focus|--speed|--branch|--fail-on) value=1 ;; -*) ;; *) has_path=1 ;; esac
+done
 [ "$has_path" = 1 ] || args+=(.)
 exec python3 "$DIR/scan.py" "${args[@]}"

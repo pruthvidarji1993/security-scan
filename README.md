@@ -1,45 +1,47 @@
 # security-scan
 
-![security-scan: one command security scan for any project](docs/social-preview.png)
+![security-scan: security, business-logic and compliance checks for any project, in one report](docs/social-preview.png)
 
 ## What is this?
 
-**security-scan** is a one-command security checkup for any software project. Point it at a
-project folder and it tells you, in plain language, where the security risks are and how to fix
-them — no security background needed, and nothing to configure per project.
+**security-scan** is a one-command checkup for any software project. Point it at a project folder and it tells
+you, in plain language, where the security risks are, which business rules can be abused, and which privacy and
+compliance gaps the code shows, with how to fix each one. No security background needed.
 
-It works out what your project is built with (Next.js, React, Node API, Django, Flask, FastAPI,
-PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker), runs
-the right security tools for it, and can then have Claude read your code for the problems tools
-usually miss: users seeing other users' data, missing login checks, forged tokens and similar
-flaws. You do not set anything up per project.
+It works out what your project is built with (Next.js, React, Node and NestJS APIs, Vue/Nuxt, Angular, Django,
+Flask, FastAPI, PHP/Laravel, React Native, Flutter, native Android, Java/Kotlin services, native iOS, Docker),
+runs the right security tools for it, and can then have Claude read your code for what tools usually miss.
+
+| You get | What it answers |
+|---|---|
+| **Security** | Can someone read or change other users' data, skip login, inject commands, or use a leaked key? |
+| **Business logic and money** | Can a price be changed by the client, a coupon reused, a payment doubled, a refund oversized? |
+| **Compliance** | Which privacy and industry rules may apply to this product, and what is missing in the code? |
+| **Dependencies and versions** | Which libraries have known flaws, and which frameworks no longer get security fixes? |
+| **Code health** | Missing timeouts, unsafe retries, missing transactions, missing tests, very large files |
+| **A plan** | A score, what to fix first, effort for each fix, and what changed since the last scan |
 
 ## Why use it
 
-- **Zero setup.** It detects your stack and picks the right checks itself — you never choose a
-  security standard or configure a tool.
-- **Finds what basic tools miss.** Automated scanners are good at spotting risky code patterns and
-  outdated libraries, but they cannot tell whether a login page actually checks who is logging in,
-  or whether one user can read another user's data. The optional Claude code review looks for
-  exactly that kind of real-world, human-style flaw.
-- **One clear report, not ten tool outputs.** Every tool's findings are merged into a single HTML
-  report: a plain-language risk summary, the affected file and line, how someone could exploit it,
-  and how to fix it — ready to read yourself or send straight to a client.
-- **Safe to run on anything.** It only reads your project. It never edits, installs, or commits
-  anything in it.
-- **Pay only for what you choose.** The automated scanners (SAST, dependency, and secret scanning)
-  are always free. The Claude code review is optional, and the token cost is shown at the end of
-  every run.
-- **Scales from one developer to a whole team.** Run it by hand on one project, schedule it weekly
-  across every project on a machine, wire it into CI, or use it as a `/secure-review` skill inside
-  Claude Code.
+- **Zero setup.** It detects your stack and picks the right checks itself.
+- **Understands the product first.** It works out the industry, countries, user roles, main flows and sensitive
+  data, marks each as Known or Assumed, and uses that to judge risk and choose compliance rules.
+- **Finds what basic tools miss.** Scanners cannot tell whether one user can read another user's data. The optional
+  Claude review looks for exactly that, and a second pass tries to disprove every Critical and High finding.
+- **One report, ready for a client.** Plain language, the affected file and line, how it could be exploited, and how
+  to fix it. Secrets are masked, and the report is checked before it is saved.
+- **Honest about limits.** What was not checked says so. It never claims a product is secure or compliant.
+- **Safe to run.** `scan.py` / `run.sh` only read your project and save reports outside it.
+- **Pay only for what you choose.** Scanners are free. The Claude review is optional, and its cost is shown.
+- **One developer or a whole team.** Run it by hand, on several repositories together, on a schedule, in CI with a
+  pass/fail result, or as `/secure-review` inside Claude Code.
 
 ## How it works
 
 ![How a scan runs: run one command, check tools, detect your stack, run scanners and an optional AI review, get one HTML report](docs/how-it-works.gif)
 
 A missing tool is offered for install before anything else runs. Scanners (SAST, dependencies,
-secrets) always run and are free. The Claude code review is the one optional, paid step — on by
+secrets) run by default and are free. The Claude code review is the one optional, paid step — on by
 default when you answer the questions, skippable with `--no-ai`. Both feed one merged, verified
 HTML report. Every run after the first only looks at what changed since the last scan (unless you
 ask for a full rescan with `--full`), so repeat scans are fast and, for the AI review, cheap.
@@ -53,13 +55,28 @@ ask for a full rescan with `--full`), so repeat scans are fast and, for the AI r
   `git fetch` first to include what others pushed.
 - **No git history** (a zip download, or a repo with no commits): the folder is scanned as it is.
 
-## GDPR compliance
+## Business context and compliance
 
-The **GDPR** review area (part of every AI review, Quick and In-Depth, in the same scan command) works out from the code what the business is
-and which regions it serves, whether GDPR applies, and checks consent, cookies, privacy notice, access and export,
-erasure, correction, retention, minimisation, sensitive data, children, security, logging, third parties and breach
-detection. The report shows each as PASS, gap, or cannot tell from code, with evidence. It is not legal advice or
-a certification.
+Every AI review first works out what the product is: industry, countries, users, roles, main flows, sensitive data,
+and whether it takes payments, handles health or children's data, uses AI or has a public website. Each fact is marked
+**Known** (stated in the repo or by you) or **Assumed** (inferred from the code). The bug-finding rounds get this as
+background.
+
+In a terminal it asks up to four short questions when the repo does not say, once per project. For CI, add an optional
+`.security-scan.json` to the project:
+
+```json
+{"industry": "pharmacy", "countries": ["India", "Jordan"], "users": "patients and pharmacists",
+ "payments": true, "health": true, "children": false, "ai": false, "public_web": true, "live": true}
+```
+
+The project file is treated as untrusted: it can add a rule, but `false` cannot switch off what the code shows.
+
+The **Compliance** review area chooses rules from those facts: GDPR, India DPDP and CERT-In, Jordan, UAE and Saudi
+data protection, California, PCI DSS, HIPAA, COPPA, the EU AI Act and accessibility. Each rule shows **Applies**,
+**Likely** or **Please confirm**, the reason, what was seen in the code, the gap and linked findings, and what its
+dates rest on. Jordan, UAE and Saudi rules are basic checks only: their dates and deadlines were not verified.
+It is not legal advice or a certification. [What each date and limit rests on](docs/law-check.md).
 
 ## What gets scanned
 
@@ -67,7 +84,7 @@ It picks the right checks for your project by itself. You do not choose a platfo
 
 | Your project | Security standard used in the report | What it looks at |
 |---|---|---|
-| Web app or API (Next.js, React, Node, Django, Flask, FastAPI, PHP/Laravel, Java/Kotlin services) | **OWASP Top 10 (2021)** | Injection, broken login and access control, weak crypto, misconfiguration, vulnerable libraries |
+| Web app or API (Next.js, React, Node, Django, Flask, FastAPI, PHP/Laravel, Java/Kotlin services) | **OWASP Top 10 (2025)**, plus **API Security Top 10 (2023)** for server projects and **LLM Top 10 (2026)** for projects with AI features | Injection, broken login and access control, weak crypto, misconfiguration, vulnerable libraries |
 | Mobile app (Flutter, React Native, Android, iOS) | **OWASP Top 10 + OWASP Mobile Top 10 (2024)**: a second table, M1 to M10 | Insecure storage, cleartext HTTP, debuggable builds, hardcoded keys, weak crypto, risky libraries, and **rooted-device / jailbreak detection** (M7) |
 | Any project | Secrets and dependencies | Passwords and keys in code and git history, libraries with known vulnerabilities, risky dependency setups |
 | Any project (optional, uses Claude tokens) | Claude code review | What tools miss: users seeing other users' data, missing login checks, forged tokens |
@@ -104,28 +121,33 @@ added, edited or committed.
 
 **4. Answer the short questions** (see [Choosing what to scan](#choosing-what-to-scan)): how to run
 (with or without Claude), which scanners, which areas Claude should review, and which model.
-**Pressing Enter on every question runs the three automatic scanners only, with no Claude review.**
-To get the Claude code review, choose mode 2 or 3 in question 1.
+**Pressing Enter on every question now runs the scanners and the full Claude review, which uses tokens.** The
+first question shows a cost estimate from the rounds it will really make; when that can pass $5 you must type `yes`,
+anything else runs the free scanners only.
 
 ## Choosing what to scan
 
 In a terminal, the scan asks a few questions. Type numbers separated by commas. Every list ends
 with **All** and **Skip (none)**; `n` also means none.
 
-1. **How should the scan run?** (Enter = 1)
+1. **How should the scan run?** (Enter = 2)
    1) Scanners only (free, no Claude), 2) Scanners + AI review (uses tokens), 3) AI review only (uses tokens).
 2. **Scanners** (free, no AI; asked for 1 and 2): SAST (semgrep, bandit, Flutter and Android/iOS config checks,
    container and infrastructure config checks), SCA (pip-audit, npm audit, osv-scanner, supply-chain checks),
    Secret scanning (gitleaks). Enter = all three.
 3. **AI review depth** (asked for 2 and 3, before the areas question): 1) **Quick** - fast check: authorization,
-   data security, key management and GDPR only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
+   data security, key management and compliance only, sonnet, diff-only (skips the periodic full re-scan); 2) **In-Depth** -
    all seven areas, today's default; 3) **Custom** - choose areas and model yourself. Enter = In-Depth.
 4. **AI code review by area** (uses tokens; only asked if you picked Custom above): Authentication, Authorization,
-   Data security, Endpoint, Confidentiality, Key management, GDPR. Enter = all seven.
+   Data security, Endpoint, Confidentiality, Key management, Compliance. Enter = all seven.
 5. **Model** (only if an area is selected; skipped for Quick, which always uses sonnet): machine default, sonnet or opus.
 
 If you pass `--no-ai`, `--types`, `--focus`, `--model` or `--speed`, the question(s) they answer are not
 asked, and question 1 (run mode) is skipped too once `--no-ai`, `--types` or `--focus` is given.
+
+After these questions, up to four short questions about the business (countries, industry, payments, live) are asked
+once per project, before anything is scanned, so you can walk away afterwards. They are not asked when any of those
+options is given, when there is no terminal, or when `.security-scan.json` already answers them.
 
 Login, permission and data-leak problems are found only by the Claude review, not by the scanners.
 Fewer areas means a shorter, cheaper review, but problems outside those areas are not looked for.
@@ -141,12 +163,15 @@ Add these after the command (or after the path). Any option skips the question i
 |---|---|
 | `--full` | Check the whole project, not just what changed |
 | `--types sast,sca,secrets` | Scanners to run (or `none`). Add `ai` to also review every area |
-| `--focus authn,authz,data,endpoint,confidentiality,keys,gdpr` | AI review areas (or `none`) |
-| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/GDPR, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
+| `--focus authn,authz,data,endpoint,confidentiality,keys,compliance` | AI review areas (or `none`) |
+| `--speed quick\|deep\|custom` | AI review depth: Quick (authz/data/keys/compliance, sonnet, diff-only), In-Depth (all areas), Custom (ask) |
 | `--model sonnet` | Model for the Claude review (any name `claude` accepts) |
 | `--branch latest\|current\|<name>` | Branch to scan (default `current`: your checkout) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
+| `--combine` | With two or more paths: one summary page over them, plus checks between them |
+| `--fail-on critical\|high` | Exit with an error when open findings at that level remain (see CI) |
+| `--strict` | With `--fail-on`: findings that need a manual test also fail the build |
 
 Example: `--types sast,secrets --focus authz,keys --model sonnet` asks nothing and runs two
 scanners plus a Claude review of authorization and key management.
@@ -169,12 +194,40 @@ withCredentials([string(credentialsId: 'anthropic-api-key', variable: 'ANTHROPIC
 }
 ```
 
-The step passes even when findings exist; read the report in `reports/`.
+Without `--fail-on` the step passes even when findings exist. To fail the build, add it:
+
+```bash
+./run.sh . --no-open --no-ai --types sast,sca,secrets --fail-on high
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | No open finding at that level in what was checked |
+| `1` | Open Critical findings (`--fail-on critical`), or Critical or High ones (`--fail-on high`) |
+| `2` | The scan could not check everything: a scan, scanner or AI review failed, files were left unread, or an option was wrong |
+
+- Open findings include ones carried from earlier scans, security and compliance, not code quality.
+- Scanner results that nobody checked (`--no-ai`) count. Findings marked "Needs manual test" are printed but do not fail the build; add `--strict` to make them fail it.
+- A scan starts in full again after one where a scanner failed or uncommitted changes were read, and on another branch.
+- A pass covers only the scanners and AI areas you selected. A skipped scanner (for example no lockfile) does not
+  fail the build; the report lists it.
 
 ## Reading the report
 
-- **Overall risk** is the worst confirmed problem: Critical, High, Moderate, Low, or
-  No confirmed issues.
+The report starts with a cover (audit ID, created and updated dates, version), then:
+
+1. **Executive summary:** score, overall risk, compliance rating, what to do first
+2. **Risk context:** which sensitive data the findings put at risk (when the review identified it)
+3. **Compliance:** each rule, why it was chosen, what was seen in the code, gaps and linked findings
+4. **Scope and method:** what was and was not checked
+5. **Project snapshot:** product, users, flows, countries, framework support, API routes and their login checks
+6. **Detailed findings**, **action plan**, and **appendices** (OWASP checklists and all findings)
+
+- **Overall risk** is the worst confirmed security problem: Critical, High, Moderate, Low, or
+  No confirmed issues. A confirmed Critical or High compliance problem raises it too.
+- **Compliance** is rated separately: the worst confirmed compliance finding, or the number of compliance gaps.
+- **Security score** (0 to 100) covers security findings only: Critical 20, High 8, Medium 3, Low 1 points, repeats
+  add less, unconfirmed count half. With a confirmed High it is at most 74, with a confirmed Critical at most 49.
 - Each finding says where it is (`file:line`), how someone could exploit it, and how to fix it.
 - **Confirmed**: Claude checked it and it is real. **Suspicion**: looks wrong but could not be
   proven. **Unverified**: found by a tool, not checked by Claude (for example with `--no-ai`, or when it
@@ -192,7 +245,8 @@ The step passes even when findings exist; read the report in `reports/`.
 - **Checks table:** each tool has a one-line description of what it does. Look for `skipped` rows. Each one says what was not checked and why
   (usually a missing dependency or lockfile).
 - **Scope** says how much code Claude read, e.g. "read 120 of 150 source files". Files it did
-  not reach are listed and are read first on the next scan.
+  not reach are listed and are read first on the next scan. Source files of 200 KB or more are never sent to
+  Claude; the report names them so you can check them by hand.
 
 The report is a single HTML file (light and dark mode, an "Export as PDF" button, safe to email).
 [Download a sample](docs/sample-report.html).
@@ -202,6 +256,18 @@ The report is a single HTML file (light and dark mode, an "Export as PDF" button
 Where reports are saved: `~/.cache/security-scan/reports/<date>/<project>/report.html`, next to
 `findings.txt` (a plain list for developers).
 
+## Several repositories in one product
+
+```bash
+./run.sh ../web ../api ../mobile --combine
+```
+
+Each repository gets its own report. `combined.html` shows each one's ratings and links to them, and with the AI
+review it also checks between them: routes one side calls, roles and permissions, status values, and login settings.
+A confirmed Critical or High **security** problem between repositories fails `--fail-on`. Mismatches that only break a
+feature are listed but never fail the build. These checks read the folders as they
+are checked out.
+
 ## Time and cost
 
 The scanners are free. Only the Claude review costs tokens, and it is kept small:
@@ -209,9 +275,10 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
 - A file that has not changed since it was last reviewed is not sent again, on any branch; its earlier findings
   are reused. If a shared auth or middleware file changes, everything is read again. A file is also read again when
   you pick another model or effort, and the periodic full scan (`full_scan_every_days`) reads everything.
-- A round holds at most 40 files and 250 KB of code.
+- A round holds at most 40 files and 250 KB of code. Migrations, seeds, scripts, CI files, Dockerfiles and the Prisma
+  schema are read too, after the application code, so a large project may cost more than before.
 - Rounds run at `medium` effort, whatever your own Claude setting is.
-- The GDPR assessment is reused only while the source code is identical (and for at most 30 days); the report
+- The compliance assessment is reused only while the source code is identical (and for at most 30 days); the report
   shows the date it was made.
 - `--full` ignores all of this and reads everything again.
 
@@ -222,7 +289,10 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
   roughly 2-10 minutes and costs about $0.30-0.50.
 - When there are Critical or High findings, a second check reads them again: one extra round for every 10 findings.
   Set `review_second_check` to `false` to turn it off.
-- A first scan of a large project can cost about $1.50-2.50. Repeat scans usually take one round.
+- The cost of a first scan is the number of rounds times that. The estimate shown before the scan counts the rounds
+  from the real file sizes (a round also stops at 250 KB), plus about three more for the business profile, compliance
+  and second check. A backend with 1,400 files comes to about 40 rounds, roughly $12-20. Repeat scans usually take
+  one round.
 - If only non-code files changed (README, lockfile), Claude is not used.
 - The total AI tokens, cost and wall-clock time are printed after every round and at the end of the
   run. Use `--no-ai`, or answer `n` to question 2, to spend nothing.
@@ -237,6 +307,9 @@ The scanners are free. Only the Claude review costs tokens, and it is kept small
 | Java / Kotlin services | Injection, weak crypto, unsafe deserialization and XXE (semgrep with findsecbugs), vulnerable Maven libraries from `pom.xml`. Gradle projects need a `gradle.lockfile` (`./gradlew dependencies --write-locks`) |
 | Containers and infrastructure config (Docker, docker-compose, Terraform) | Containers that run as root or in privileged mode, dangerous Linux capabilities, unpinned (`:latest`) images, cloud security groups open to the internet, public storage, databases open to the public internet, unencrypted storage, hardcoded cloud credentials |
 | Mobile apps (OWASP Mobile Top 10) | For Flutter, React Native, Android and iOS projects the report adds an **OWASP Mobile Top 10 (2024)** table (M1-M10) next to the web Top 10, and tags each finding with its mobile category. Includes **rooted-device / jailbreak detection** (M7): the scan reports apps that have no root, jailbreak or tamper check, and Claude judges whether an existing check is real. Also covered: insecure storage, cleartext or user-CA network trust, debuggable builds, weak crypto, vulnerable libraries. Web-only projects do not get this table |
+| Framework support | Next.js, Node.js, Angular, Vue, Nuxt, NestJS, Django, Laravel and PHP versions past or near end of support. Only versions written as one release line (`14.x`, `^14.2`, `==4.2`) are judged |
+| Code health | Very large files and no tests. Reported as quality findings, not part of the security score. Project linters are not run, because they execute project code |
+| Business logic (AI) | Prices trusted from the client, negative quantities, coupon reuse, double payment, oversized refunds, wrong status changes |
 | Claude code review | Users reaching other users' data, admin pages without login checks, unverified tokens, injection, weak password storage, missing rate limits, unsafe uploads, risky deploy settings |
 
 On a fresh clone, vulnerable npm libraries are still found from the lockfile, but some JavaScript
@@ -288,7 +361,9 @@ Then edit [`config.json`](config.json):
 | `review_second_check` | A second Claude pass tries to disprove each Critical and High finding (default `true`) |
 | `review_batch_kb` | Most code per round (default 250) |
 | `review_effort` | Claude effort per round: `low`, `medium` (default), `high`; `""` = your own setting |
-| `gdpr_every_days` | Longest a GDPR assessment of unchanged code is reused (default 30). `0` = every run |
+| `compliance_every_days` | Longest a compliance assessment of unchanged code is reused (default 30). `0` = every run |
+| `compliance_on_diff` | `true` (default): a changed source file means a new compliance assessment. `false`: small incremental scans keep the last assessment (the report says the code changed) until a full scan or `compliance_every_days` |
+| `profile_every_days` | Longest the business profile is reused (default 30) |
 | `branch` | `current` (default, your checkout), `latest` (the branch with the newest commit), or a branch name |
 | `full_scan_every_days` | Do a full scan when the last one is this old (default 30). `0` = never |
 
@@ -305,7 +380,9 @@ questions belong to `scan.py` / `run.sh`.
 
 ## Safety
 
-- It only reads your project. It never edits, commits or pulls.
+- It only reads your project. It never edits, commits or pulls, and reports are saved outside it.
+  (`/secure-review` inside Claude Code is different: it saves reports in `.secure-review/` in the project and lists
+  that folder in `.git/info/exclude`.)
 - The Claude code review runs with no file-write tool at all - it cannot modify, create or delete
   anything, anywhere, not even its own report files (those are written by the scan tool itself,
   from Claude's answer). It also ignores any instructions found inside your code.
