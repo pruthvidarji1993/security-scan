@@ -147,6 +147,7 @@ Add these after the command (or after the path). Any option skips the question i
 | `--branch latest\|current\|<name>` | Branch to scan (default `current`: your checkout) |
 | `--no-ai` | No Claude review (free, but less thorough) |
 | `--no-open` | Do not open the report in the browser |
+| `--fail-on critical\|high` | Exit with an error when open findings at that level remain (see CI) |
 
 Example: `--types sast,secrets --focus authz,keys --model sonnet` asks nothing and runs two
 scanners plus a Claude review of authorization and key management.
@@ -169,12 +170,30 @@ withCredentials([string(credentialsId: 'anthropic-api-key', variable: 'ANTHROPIC
 }
 ```
 
-The step passes even when findings exist; read the report in `reports/`.
+Without `--fail-on` the step passes even when findings exist. To fail the build, add it:
+
+```bash
+./run.sh . --no-open --no-ai --types sast,sca,secrets --fail-on high
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | No open finding at that level in what was checked |
+| `1` | Open Critical findings (`--fail-on critical`), or Critical or High ones (`--fail-on high`) |
+| `2` | The scan could not check everything: a scan, scanner or AI review failed, files were left unread, or an option was wrong |
+
+- Open findings include ones carried from earlier scans, security and compliance, not code quality.
+- Scanner results that nobody checked (`--no-ai`) count. Findings marked "Needs manual test" are printed but do not fail the build.
+- A pass covers only the scanners and AI areas you selected. A skipped scanner (for example no lockfile) does not
+  fail the build; the report lists it.
 
 ## Reading the report
 
-- **Overall risk** is the worst confirmed problem: Critical, High, Moderate, Low, or
-  No confirmed issues.
+- **Overall risk** is the worst confirmed security problem: Critical, High, Moderate, Low, or
+  No confirmed issues. A confirmed Critical or High compliance problem raises it too.
+- **Compliance** is rated separately: the worst confirmed compliance finding, or the number of GDPR gaps.
+- **Security score** (0 to 100) covers security findings only: Critical 20, High 8, Medium 3, Low 1 points, repeats
+  add less, unconfirmed count half. With a confirmed High it is at most 74, with a confirmed Critical at most 49.
 - Each finding says where it is (`file:line`), how someone could exploit it, and how to fix it.
 - **Confirmed**: Claude checked it and it is real. **Suspicion**: looks wrong but could not be
   proven. **Unverified**: found by a tool, not checked by Claude (for example with `--no-ai`, or when it
@@ -192,7 +211,8 @@ The step passes even when findings exist; read the report in `reports/`.
 - **Checks table:** each tool has a one-line description of what it does. Look for `skipped` rows. Each one says what was not checked and why
   (usually a missing dependency or lockfile).
 - **Scope** says how much code Claude read, e.g. "read 120 of 150 source files". Files it did
-  not reach are listed and are read first on the next scan.
+  not reach are listed and are read first on the next scan. Source files of 200 KB or more are never sent to
+  Claude; the report names them so you can check them by hand.
 
 The report is a single HTML file (light and dark mode, an "Export as PDF" button, safe to email).
 [Download a sample](docs/sample-report.html).
@@ -305,7 +325,9 @@ questions belong to `scan.py` / `run.sh`.
 
 ## Safety
 
-- It only reads your project. It never edits, commits or pulls.
+- It only reads your project. It never edits, commits or pulls, and reports are saved outside it.
+  (`/secure-review` inside Claude Code is different: it saves reports in `.secure-review/` in the project and lists
+  that folder in `.git/info/exclude`.)
 - The Claude code review runs with no file-write tool at all - it cannot modify, create or delete
   anything, anywhere, not even its own report files (those are written by the scan tool itself,
   from Claude's answer). It also ignores any instructions found inside your code.

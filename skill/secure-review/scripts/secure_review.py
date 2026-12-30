@@ -1030,7 +1030,7 @@ def cmd_scan(a):
     raw = out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     is_git = run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=root)[0] == 0  # no commits = plain folder
-    if is_git:
+    if is_git and out.is_relative_to(root):  # reports kept elsewhere: nothing to hide, the project is not touched
         exclude_output(root)
     mode, base, changed, notes = a.mode, a.base, None, []
     if a.changed_from:  # caller decided what changed (e.g. a folder without git history)
@@ -1223,6 +1223,8 @@ def check_state(cat, meta, tools, review):
             gaps.append("the AI review did not cover " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in areas - focus))
         if unread:
             gaps.append(f"{unread} source file(s) were not read")
+        if meta.get("tooBig"):
+            gaps.append(f"{len(meta['tooBig'])} source file(s) were too large to read")
         if cat in ("A01", "M3") and no_route_list(meta, review):
             gaps.append("there is no list of routes and their login checks")
         if not gaps:
@@ -1243,6 +1245,14 @@ def no_route_list(meta, review):
     return bool(meta["mode"] != "deps" and SERVER_STACKS & set(meta["stacks"]) and not review.get("routes"))
 
 
+def too_big_note(meta):
+    big = meta.get("tooBig") or []
+    if not big:
+        return []
+    return [f"{len(big)} source file(s) of 200 KB or more were not read by the AI review: {', '.join(big[:10])}"
+            f"{' ...' if len(big) > 10 else ''}. Check them by hand."]
+
+
 def limited_review(meta, review):
     """Plain-English list of what the AI review was told to leave out or did not reach; empty for a complete one."""
     if not review:
@@ -1254,14 +1264,15 @@ def limited_review(meta, review):
                    + ". Not reviewed: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a not in focus) + ".")
     if unread:
         out.append(f"The AI review did not read {unread} source file(s). The next scan reads them first.")
-    return out
+    return out + too_big_note(meta)
 
 
 def coverage_gaps(meta, review):
     """Why a clean-looking report must not be read as 'secure': what the review did not cover."""
     if not review:
         return ["AI code review did not run, so this report is automated rules only. Access control, IDOR, CSRF, session and SSRF "
-                "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'."]
+                "flaws were not reviewed, and scanners miss most of them. Do not read the absence of findings as 'secure'.",
+                *too_big_note(meta)]
     gaps = limited_review(meta, review)
     if no_route_list(meta, review):
         gaps.append("The review gave no route inventory for a project that serves routes, so which endpoints lack authentication "
@@ -1269,12 +1280,30 @@ def coverage_gaps(meta, review):
     return gaps
 
 
+RATINGS = (("critical", "Critical"), ("high", "High"), ("medium", "Moderate"), ("low", "Low"))
+
+
 def rating(shown, reviewed=True):
-    sec = [f for f in shown if f.get("category", "security") == "security" and f["status"] == "confirmed"]
-    for sev, label in (("critical", "Critical"), ("high", "High"), ("medium", "Moderate"), ("low", "Low")):
-        if any(f["severity"] == sev for f in sec):
+    """Overall risk: the worst confirmed security problem. A Critical or High compliance problem raises it too."""
+    for sev, label in RATINGS:
+        if any(f["severity"] == sev and f["status"] == "confirmed"
+               and (f.get("category", "security") == "security"
+                    or (f.get("category") == "compliance" and sev in ("critical", "high"))) for f in shown):
             return label
     return "No confirmed issues" if reviewed else "Not assessed"
+
+
+def compliance_rating(shown, gdpr_gaps, gdpr_assessed):
+    """Worst confirmed compliance finding, else what the GDPR checks saw. Never says "compliant"."""
+    rows = [f for f in shown if f.get("category") == "compliance" and f["status"] != "false-positive"]
+    for sev, label in RATINGS:
+        if any(f["severity"] == sev and f["status"] == "confirmed" for f in rows):
+            return label
+    if gdpr_gaps:
+        return f"{gdpr_gaps} GDPR gap(s)"
+    if rows:
+        return "Needs checking"
+    return "No gaps seen in code" if gdpr_assessed else "Not assessed"
 
 
 def logo_uri():
@@ -1477,9 +1506,11 @@ def check_locations(root, findings):
     if not Path(root).is_dir():
         return
     for f in findings:
-        if f.get("source") != "ai" or f["status"] != "confirmed" or f.get("category", "security") != "security":
+        category = f.get("category", "security")
+        if f.get("source") != "ai" or f["status"] != "confirmed" or category not in ("security", "compliance"):
             continue
-        serious = f["severity"] in ("critical", "high")
+        # a compliance gap such as "no privacy policy" has no file or line to point to
+        serious = f["severity"] in ("critical", "high") and category == "security"
         if not f.get("file"):
             problem = "The review gave no file for it." if serious else None
         elif not f.get("line"):
@@ -1583,7 +1614,9 @@ def cmd_report(a):
     shown = [f for f in findings if f["status"] in ("confirmed", "suspicion", "unverified")
              and f.get("category", "security") == "security"]
     print(f"report: {d / 'report.html'}\noverall risk: {rating(findings, bool(review))}")
-    print(f"GDPR: {report_html.gdpr_status(review.get('gdpr'))[0]}")
+    head, gaps = report_html.gdpr_status(review.get("gdpr"))
+    print(f"compliance: {compliance_rating(findings, gaps, bool(report_html.gdpr_checks(review.get('gdpr'))))}")
+    print(f"GDPR: {head}")
     for g in coverage_gaps(scan["meta"], review):
         print(f"WARNING: {g}")
     for f in shown[:60]:
@@ -1865,6 +1898,14 @@ def cmd_selftest(_):
     page = render(scan, {"gdpr": gd}, [])
     assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "GDPR compliance" in page
     assert "Not assessed" in render(scan, {}, []) and "no gaps visible" in render(scan, {"gdpr": {"checks": [{"status": "pass"}]}}, [])
+    law = lambda sev, status="confirmed": {"category": "compliance", "severity": sev, "status": status}
+    assert rating([law("high")]) == "High" and rating([law("critical")]) == "Critical"
+    assert rating([law("medium")]) == "No confirmed issues" and rating([law("high", "suspicion")]) == "No confirmed issues"
+    assert compliance_rating([law("medium")], 0, True) == "Moderate" and compliance_rating([], 2, True) == "2 GDPR gap(s)"
+    assert compliance_rating([], 0, False) == "Not assessed" and compliance_rating([], 0, True) == "No gaps seen in code"
+    big = {**scan["meta"], "tooBig": ["a.js"]}
+    assert check_state("A03", big, [], {"summary": {}})[0] == "PARTLY CHECKED"
+    assert any("200 KB" in g for g in coverage_gaps(big, {"summary": {}})) and any("200 KB" in g for g in coverage_gaps(big, {}))
     srv = {**scan, "meta": {**scan["meta"], "stacks": ["node-api"]}}
     assert "route inventory" in render(srv, {"summary": {}}, []) and "route inventory" not in render(srv, {"routes": [{"method": "GET", "path": "/", "auth": "none"}]}, [])
     assert not coverage_gaps({**srv["meta"], "mode": "deps"}, {"summary": {}})

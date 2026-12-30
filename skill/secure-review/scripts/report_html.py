@@ -186,6 +186,10 @@ def attach_evidence(root, findings, context=2, max_lines=12, mask=lambda text, f
 
 
 def score_of(findings):
+    return score_parts(findings)[1]
+
+
+def score_parts(findings):
     """100 minus weighted findings. A group of identical hits counts once, plus a quarter per extra place
     (max four), so 200 copies of one lint rule cannot zero the score. Unconfirmed results count half."""
     groups = {}
@@ -195,9 +199,10 @@ def score_of(findings):
     penalty = 0.0
     for (_, _, sev, status), g in groups.items():
         penalty += SEV_WEIGHT.get(sev, 0) * (1 + 0.25 * min(len(g) - 1, 4)) * (1 if status == "confirmed" else 0.5)
-    score = max(0, round(100 - penalty))
+    points = max(0, round(100 - penalty))
     sev = {f["severity"] for g in groups.values() for f in g if f["status"] == "confirmed"}
-    return min(score, 49) if "critical" in sev else min(score, 74) if "high" in sev else score  # keeps score and verdict consistent
+    cap = 49 if "critical" in sev else 74 if "high" in sev else 100  # keeps score and verdict consistent
+    return points, min(points, cap)
 
 
 def score_verdict(score, crit, high):
@@ -293,7 +298,12 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     security, quality = by_cat("security"), [f for f in shown if f.get("category", "security") != "security"]
     sev_n = lambda items, k: sum(f["severity"] == k for f in items)
     crit, high = sev_n(security, "critical"), sev_n(security, "high")
-    score = score_of(findings)
+    points, score = score_parts(findings)
+    score_note = (f" Here the points alone give {points}, and the limit for a confirmed "
+                  f"{'Critical' if score == 49 else 'High'} finding brings it down to {score}.") if points != score else ""
+    gdpr_head, gdpr_gaps = gdpr_status(review.get("gdpr"))
+    comp = sr.compliance_rating(shown, gdpr_gaps, bool(gdpr_checks(review.get("gdpr"))))
+    comp_serious = [f for f in shown if f.get("category") == "compliance" and f["severity"] in ("critical", "high")]
     effort_of = lambda f: (f.get("effort") or DEFAULT_EFFORT.get(f["source"], "")).upper()[:1]
     quick = lambda f: effort_of(f) == "S" and f["severity"] in ("critical", "high", "medium")
     loc = lambda f: f"{f['file']}:{f['line']}" if f.get("file") and f.get("line") else (f.get("file") or "whole project")
@@ -342,7 +352,7 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     sections = []  # (id, title, html)
 
     # Summary
-    top = groups([f for f in security if f["severity"] in ("critical", "high") and f["status"] == "confirmed"])
+    top = groups([f for f in security + comp_serious if f["severity"] in ("critical", "high") and f["status"] == "confirmed"])
     top = sorted(top, key=lambda g: (sr.SEVERITIES.index(g[0]["severity"]), -len(g)))
     today = "".join(
         f"<li><strong>{e(g[0]['title'].split('. ')[0][:110])}.</strong> "
@@ -356,6 +366,8 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
         "Automated checks only. The AI review did not run, so access-control flaws are not counted and this score is an upper bound.")
     if sr.limited_review(meta, review):
         caption += " This was a limited review, so the real score can be lower. See Scope and method."
+    if comp_serious or gdpr_gaps:
+        caption += " The score covers security only. Compliance has open problems that it does not count."
     kpi = lambda v, l, n="": f"<div class='kpi'><div class='kpi-value'>{v}</div><div class='kpi-label'>{l}</div><div class='kpi-note'>{n}</div></div>"
     top_risks = review.get("top_risks") or [
         {"title": g[0]["title"].split(". ")[0][:100], "text": g[0].get("detail", "")[:200], "ids": [x["did"] for x in g[:3]]} for g in top[:5]]
@@ -374,15 +386,17 @@ def render(sr, scan, review, findings, fixed=None, scan_number=1):
     sections.append(("summary", "Executive summary", f"""
 <div class="hero"><div><div class="hero-figure">{score}</div><div class="hero-caption">Security score (0 to 100)</div></div>
 <div class="meter">{meter}<p><strong>{e(caption)}</strong></p></div>
-<div><span class="badge sev-{'critical' if risk == 'Critical' else 'high' if risk == 'High' else 'medium' if risk == 'Moderate' else 'low' if risk == 'Low' else 'informational'}">Overall risk: {e(risk)}</span></div></div>
+<div><span class="badge sev-{'critical' if risk == 'Critical' else 'high' if risk == 'High' else 'medium' if risk == 'Moderate' else 'low' if risk == 'Low' else 'informational'}">Overall risk: {e(risk)}</span><br>
+<span class="badge sev-{'critical' if comp == 'Critical' else 'high' if comp == 'High' else 'medium' if comp == 'Moderate' or 'gap(s)' in comp else 'low' if comp == 'Low' else 'informational'}">Compliance: {e(comp)}</span></div></div>
 {since_html}
 <div class="kpis">{kpi(crit, 'Critical findings', 'Fix before anything else')}{kpi(high, 'High findings', 'Fix in this sprint')}
-{kpi(sev_n(security, 'medium'), 'Medium findings', 'Fix in 1 to 2 sprints')}{kpi(sev_n(security, 'low') + sev_n(security, 'info') + len(quality), 'Low, informational and quality', 'Plan them')}
+{kpi(sev_n(security, 'medium'), 'Medium findings', 'Fix in 1 to 2 sprints')}{kpi(sev_n(security, 'low') + sev_n(security, 'info'), 'Low and informational', 'Plan them')}
+{kpi(len(quality), 'Compliance and quality findings', f'{len(comp_serious)} compliance finding(s) are High or Critical' if comp_serious else 'Not part of the security score')}
 {kpi(sum(quick(f) for f in shown), 'Quick Wins', 'Medium or higher, under 2 hours each')}</div>
 {f"<div class='callout'><h3>Do these first</h3><ol>{today}</ol></div>" if today else ''}
 {paras(summary.get('executive')) or "<p class='empty'>The executive summary was not written (the AI review did not run).</p>"}
 <p>This report records <strong>{len(shown)} findings: {sev_n(shown, 'critical')} Critical, {sev_n(shown, 'high')} High, {sev_n(shown, 'medium')} Medium, {sev_n(shown, 'low')} Low and {sev_n(shown, 'info')} Informational</strong>. {n_all} are about security and {len(quality)} are about compliance or code quality.</p>
-<p>The score starts at 100 and loses points for each finding (Critical 20, High 8, Medium 3, Low 1; unconfirmed results count half). A low score does not mean the code has no value: most Critical and High fixes are small, and the score rises quickly once they are done.</p>
+<p>The security score starts at 100 and loses points for each security finding (Critical 20, High 8, Medium 3, Low 1). The same problem found in more places adds a quarter for each, up to four. Unconfirmed results count half. Then a limit applies: with any confirmed Critical finding the score cannot be above 49, and with any confirmed High finding it cannot be above 74. Compliance and code quality findings do not change the score.{score_note} A low score does not mean the code has no value: most Critical and High fixes are small, and the score rises quickly once they are done.</p>
 {f"<h3>Top risks</h3><ol>{risks_html}</ol>" if risks_html else ''}"""))
 
     # Risk and legal context

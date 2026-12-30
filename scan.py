@@ -4,7 +4,8 @@
 Per repo: deterministic scan (secure-review skill) -> best-effort AI review via
 headless `claude -p` -> HTML report. The branch with the newest commit is the one scanned. A repo is rescanned only
 when that commit moved, and then only the commits since the last completed scan. A folder without git
-history is scanned as it is. Stdlib only. Usage: scan.py [path...] [--full] [--selftest]
+history is scanned as it is. Stdlib only. Usage: scan.py [path...] [--full] [--fail-on critical|high] [--selftest]
+With --fail-on: exit 1 = open findings at that level or worse, exit 2 = the scan could not check everything.
 """
 import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,6 +24,55 @@ MAX_DEPTH = 3
 
 def say(msg):
     print(f"[security-scan] {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    """Stop before or without a result. Exit 2, so CI can tell it apart from findings (exit 1)."""
+    say(msg)
+    sys.exit(2)
+
+
+VALUE_FLAGS = ("--model", "--types", "--focus", "--speed", "--branch", "--fail-on")
+BARE_FLAGS = ("--no-ai", "--no-open", "--full", "--selftest")
+
+
+def parse_paths(argv):
+    """The project paths in `argv`. An unknown flag stops the run: a mistyped --fail-on must not pass a CI build."""
+    paths, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a in VALUE_FLAGS:
+            skip = True
+        elif a.startswith("-"):
+            if a not in BARE_FLAGS:
+                die(f"unknown option: {a} (options: {', '.join(BARE_FLAGS[:-1] + VALUE_FLAGS)})")
+        else:
+            paths.append(a)
+    return paths
+
+
+def choose_fail_on(argv):
+    if "--fail-on" not in argv:
+        return None
+    i = argv.index("--fail-on")
+    v = argv[i + 1] if i + 1 < len(argv) else ""
+    if v not in ("critical", "high"):
+        die("--fail-on takes critical or high")
+    return v
+
+
+def gate(history, level):
+    """(open findings at `level` or worse, how many more need a manual test) from the findings history, which holds
+    every finding still open, also those carried from earlier scans. None = there is no history to judge from.
+    Unverified scanner results count: without the AI review nothing is ever "confirmed"."""
+    stored = load_json(history, {}).get("findings")
+    if stored is None:
+        return None
+    levels = ("critical",) if level == "critical" else ("critical", "high")
+    rows = [f for f in stored.values() if f.get("severity") in levels and f.get("category", "security") != "quality"]
+    return ([f for f in rows if f.get("status") in ("confirmed", "unverified")],
+            sum(f.get("status") == "suspicion" for f in rows))
 
 
 class Heartbeat:
@@ -303,6 +353,31 @@ def looks_bundled(path):
         return any(len(line) > 1000 for line in f.read(50_000).splitlines())
 
 
+MAX_FILE = 200_000  # bytes; bigger files are not sent to the AI, and the report names the hand-written ones
+
+
+def is_source(f):
+    p = Path(f)
+    dirs = set(p.parts[:-1])
+    return (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
+            and not any(x in p.name for x in (".test.", ".spec.", ".d.ts", "_test."))
+            and not WASTE_NAME_RX.search(p.name))
+
+
+def too_big(repo):
+    """Source files the AI review leaves out for their size, over the whole project: an incremental scan must not
+    forget one that did not change."""
+    out = []
+    for f in list_files(repo):
+        p = repo / f
+        try:
+            if is_source(f) and p.is_file() and p.stat().st_size >= MAX_FILE and not looks_bundled(p):
+                out.append(f)
+        except OSError:
+            continue
+    return out
+
+
 def review_files(repo, meta, pending=()):
     """Source files the AI must read in full: the changed files in diff mode (else all tracked files),
     plus files a previous run did not get to. Entry points (routes, auth, handlers) first. Byte-identical
@@ -313,12 +388,7 @@ def review_files(repo, meta, pending=()):
         files = list_files(repo)
     keep, unreadable = [], []
     for f in dict.fromkeys([*files, *pending]):
-        p = Path(f)
-        dirs = set(p.parts[:-1])
-        if not (p.suffix.lower() in SRC_EXT and not NOT_REVIEWED & dirs and not ("libs" in dirs and SERVED & dirs)
-                and not any(x in p.name for x in (".test.", ".spec.", ".d.ts", "_test."))
-                and not WASTE_NAME_RX.search(p.name)
-                and (repo / f).is_file() and (repo / f).stat().st_size < 200_000):  # bigger is generated or bundled
+        if not (is_source(f) and (repo / f).is_file() and (repo / f).stat().st_size < MAX_FILE):
             continue
         try:
             bundled = looks_bundled(repo / f)
@@ -510,7 +580,7 @@ def pick(argv, flag, title, opts, enter, no_terminal, extra=()):
         if val == "none":
             return set()
         if not got or got - set(keys) - set(extra):
-            sys.exit(f"[security-scan] {flag} takes a comma list of: {', '.join(keys + list(extra))}, or none")
+            die(f"{flag} takes a comma list of: {', '.join(keys + list(extra))}, or none")
         return got
     tty = tty_in()
     if not tty:
@@ -601,7 +671,7 @@ def choose_speed(argv):
         i = argv.index("--speed")
         v = argv[i + 1] if i + 1 < len(argv) else ""
         if v not in ("quick", "deep", "custom"):
-            sys.exit("[security-scan] --speed takes quick, deep, or custom")
+            die("--speed takes quick, deep, or custom")
         return v
     if {"--focus", "--model"} & set(argv):
         return "custom"  # explicit flag: the caller already decided
@@ -625,7 +695,7 @@ def choose_model(argv):
     if "--model" in argv:
         i = argv.index("--model")
         if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-            sys.exit("[security-scan] --model needs a name, e.g. --model sonnet")
+            die("--model needs a name, e.g. --model sonnet")
         return argv[i + 1]
     tty = tty_in()
     if not tty:
@@ -1070,6 +1140,13 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="
     say(f"stack: {', '.join(stacks)}; scanners done, {sum(counts(out).values())} raw findings")
     meta = load_json(out / "scan.json", {}).get("meta", {})
     files, left = review_files(repo, meta, pending), []
+    big = too_big(repo) if cfg["ai_review"] else []
+    if big:
+        say(f"AI review: {len(big)} source file(s) of 200 KB or more are not read: {', '.join(big[:5])}"
+            + (f" (+{len(big) - 5} more)" if len(big) > 5 else ""))
+        data = load_json(out / "scan.json", {})
+        data.setdefault("meta", {})["tooBig"] = big
+        (out / "scan.json").write_text(json.dumps(data, indent=1))
     if not cfg["ai_review"]:
         review = "disabled"
     elif not files:  # no AI tokens where there is no code for it to read
@@ -1085,13 +1162,19 @@ def scan_repo(repo, mode, base, day_dir, cfg, pending=(), history=None, branch="
     r = subprocess.run(["python3", str(RUNNER), "report", "--dir", str(out), "--history", str(history)],
                        capture_output=True, text=True)
     (out / "findings.txt").write_text(r.stdout)
+    if r.returncode or not (out / "report.html").exists():  # never record a scan that has no report
+        (out / "error.log").write_text(r.stdout[-2000:] + r.stderr[-2000:])
+        say(f"report failed, details in {out / 'error.log'}")
+        return {"status": "report failed", "mode": mode}
+    failed = sorted({t["tool"] for t in load_json(out / "scan.json", {}).get("tools", []) if t["status"] == "failed"})
     risk = next((l for l in r.stdout.splitlines() if l.startswith("overall risk")), "overall risk: ?")
     c = counts(out)
     if review == "not needed":
         risk = f"Scanner results only (no source code to review): {sum(c.values())} findings"
     elif review != "ok":  # nothing verified, so "No confirmed issues" would be misleading
         risk = f"UNVERIFIED (scanner only): {sum(c.values())} raw findings"
-    return {"status": "scanned", "mode": mode, "review": review, "risk": risk, "counts": c, "left": left}
+    return {"status": "scanned", "mode": mode, "review": review, "risk": risk, "counts": c, "left": left,
+            "failed": failed}
 
 
 def main():
@@ -1102,6 +1185,8 @@ def main():
            "review_batch_kb": 250, "review_effort": "medium", "gdpr_every_days": 30, **load_json(os.environ.get("SECURITY_SCAN_CONFIG", HERE / "config.json"), {})}
     global EFFORT
     EFFORT = cfg["review_effort"]
+    paths = parse_paths(sys.argv[1:])
+    fail_on = choose_fail_on(sys.argv)
     if "--no-ai" in sys.argv:
         cfg["ai_review"] = False
     global MODEL, TYPES, FOCUS, ASK
@@ -1127,17 +1212,19 @@ def main():
     if FOCUS:
         TYPES.add("ai")
     if not TYPES:
-        sys.exit("[security-scan] nothing selected: pick at least one scanner or one AI area")
+        die("nothing selected: pick at least one scanner or one AI area")
     cfg["ai_review"] = bool(FOCUS)
+    problems, blocking, manual = [], [], 0  # for --fail-on
     if FOCUS:
         ok, why = claude_available()
         if not ok:
             if TYPES - {"ai"}:  # some scanners were also picked: degrade to scanners-only for this run
                 say(f"AI review skipped: {why}. Continuing with scanners only.")
+                problems.append(f"the AI review did not run: {why}")
                 FOCUS, cfg["ai_review"] = set(), False
                 TYPES.discard("ai")
             else:
-                sys.exit(f"[security-scan] AI review was selected but {why}.")
+                die(f"AI review was selected but {why}.")
     if speed == "quick":
         cfg["full_scan_every_days"] = 0  # Quick stays diff-only, never triggers a periodic full re-scan
     if FOCUS:
@@ -1148,7 +1235,7 @@ def main():
     if "--branch" in sys.argv:
         i = sys.argv.index("--branch")
         if i + 1 >= len(sys.argv) or sys.argv[i + 1].startswith("--"):
-            sys.exit("[security-scan] --branch takes latest, current, or a branch name")
+            die("--branch takes latest, current, or a branch name")
         cfg["branch"] = sys.argv[i + 1]
     day_dir = HERE / "reports" / datetime.now().strftime("%Y-%m-%d_%H%M")
     (HERE / "reports").mkdir(exist_ok=True)
@@ -1156,15 +1243,23 @@ def main():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        sys.exit("[security-scan] a scan is already running (started earlier, maybe in another "
+        die("a scan is already running (started earlier, maybe in another "
                  "terminal). Wait for it to finish, then run again. If you paused it with Ctrl+Z, "
                  "type `fg` in that terminal, or stop it with: pkill -f security-scan/scan.py")
     day_dir.mkdir(parents=True, exist_ok=True)
 
     state = load_json(STATE, {})
     rows, todo, html_reports, saved = [], [], [], []
-    explicit = [Path(a).expanduser().resolve() for i, a in enumerate(sys.argv[1:], 1)
-                if not a.startswith("--") and sys.argv[i - 1] not in ("--model", "--types", "--focus", "--speed", "--branch")]
+    explicit = [Path(a).expanduser().resolve() for a in paths]
+
+    def judge(name, history):
+        nonlocal manual
+        got = gate(history, fail_on)
+        if got is None:
+            problems.append(f"{name}: no findings history to judge from; run with --full")
+        else:
+            blocking.extend((name, f) for f in got[0])
+            manual += got[1]
     # `scan.py <path>`: scan exactly these; like scheduled runs, only the commits since the last
     # completed scan of that path unless --full
     for repo in explicit or configured(cfg, rows):
@@ -1178,6 +1273,17 @@ def main():
                         target["sha"] if target else None)
         if p is None:
             rows.append((repo.name, extra, "", "", ""))
+            if fail_on and extra.startswith("unchanged"):  # not scanned again: its open findings still count
+                entry = state.get(str(repo), {})
+                judge(repo.name, history_file(repo, target, entry))
+                if entry.get("pending"):
+                    problems.append(f"{repo.name}: {len(entry['pending'])} file(s) were never read by the AI review")
+                if entry.get("failed"):
+                    problems.append(f"{repo.name}: {', '.join(entry['failed'])} failed in the last scan; run with --full")
+                if target and target["sha"] == target["head"] and git(repo, "status", "--porcelain")[1]:
+                    problems.append(f"{repo.name}: uncommitted changes were not checked; run with --full")
+            elif fail_on:
+                problems.append(f"{repo.name}: {extra}")
         else:
             todo.append((repo, p, extra, target))
     # never-scanned first, then least recently scanned, so a capped run still rotates fairly
@@ -1207,6 +1313,17 @@ def main():
             (crash_dir / "crash.log").write_text(traceback.format_exc())
             say(f"{repo.name}: crashed ({type(e).__name__}: {e}); traceback in {crash_dir}/crash.log")
             res = {"status": f"error: {type(e).__name__}", "mode": mode}
+        if fail_on:
+            if res["status"] != "scanned":
+                problems.append(f"{repo.name}: {res['status']}")
+            else:
+                judge(repo.name, history_file(repo, target, state.get(str(repo), {})))
+                if res.get("review") not in ("ok", "not needed", "disabled"):
+                    problems.append(f"{repo.name}: the AI review failed ({res.get('review')})")
+                if res.get("left"):
+                    problems.append(f"{repo.name}: {len(res['left'])} file(s) were not read by the AI review")
+                if res.get("failed"):
+                    problems.append(f"{repo.name}: {', '.join(res['failed'])} failed")
         if explicit and res["status"] == "scanned":
             html_reports.append((day_dir / repo.name / "report.html", res["risk"]))
         # Remember the commit only once the review finished, so a failed or timed-out review is
@@ -1217,7 +1334,7 @@ def main():
             now, prev = datetime.now().isoformat(timespec="seconds"), state.get(str(repo), {})
             head, files = head if isinstance(head, tuple) else (head, None)
             state[str(repo)] = {"sha": head, "at": now, **({"branch": target["name"]} if target else {}), **({"files": files} if files else {}),
-                                "ai": res["review"] != "disabled", "pending": res.get("left", []),
+                                "ai": res["review"] != "disabled", "pending": res.get("left", []), "failed": res.get("failed", []),
                                 "report": str(day_dir / repo.name / "report.html"),
                                 "full_at": now if mode == "full" else prev.get("full_at", prev.get("at", now)),
                                 "full_sha": head if mode == "full" else prev.get("full_sha", prev.get("sha"))}
@@ -1261,6 +1378,34 @@ def main():
         subprocess.run(["osascript", "-e",
                         f'display notification "{scanned} repos scanned" with title "Security scan"'],
                        capture_output=True)
+    if fail_on:
+        # rows that never reached the loop above: not found, no such branch, over the per-run limit
+        problems += [f"{r[0]}: {r[1]}" for r in rows if r[1].startswith(("project not found", "branch not found", "deferred"))
+                     and f"{r[0]}: {r[1]}" not in problems]
+        if not rows:
+            problems.append("no project was found to scan")
+        sys.exit(verdict(fail_on, blocking, manual, problems))
+
+
+def verdict(level, blocking, manual, problems):
+    """Print why a --fail-on run passes or fails, and give the exit code."""
+    want = "Critical" if level == "critical" else "Critical or High"
+    for name, f in blocking[:20]:
+        say(f"fail-on: [{f['severity'].upper()}] {name} {f.get('did', '')} {f.get('file') or 'whole project'} - {f['title'][:100]}")
+    for p in problems:
+        say(f"fail-on: not fully checked: {p}")
+    if manual:
+        say(f"fail-on: {manual} {want} finding(s) need a manual test and do not fail the build; see the report")
+    code = 1 if blocking else 2 if problems else 0
+    say(f"fail-on {level}: " + (f"FAILED, {len(blocking)} open {want} finding(s)" if code == 1
+                                else "FAILED, the scan could not check everything" if code == 2
+                                else f"passed, no open {want} finding in what was checked"))
+    return code
+
+
+def contextlib_quiet():
+    import contextlib, io
+    return contextlib.redirect_stderr(io.StringIO())
 
 
 def selftest():
@@ -1564,6 +1709,30 @@ def selftest():
         assert not ok and "rc=1" in why, why
     finally:
         claude_pass, shutil.which = real, real_which
+    assert parse_paths(["p", "--types", "sast", "--no-ai", "--fail-on", "high", "q"]) == ["p", "q"]
+    for bad in (["--failon", "high"], ["--fail-on=high"]):
+        try:
+            parse_paths(bad)
+            raise AssertionError(bad)
+        except SystemExit as x:
+            assert x.code == 2
+    with tempfile.TemporaryDirectory() as t:
+        h = Path(t) / "h.json"
+        assert gate(h, "high") is None  # no history is never a pass
+        row = lambda sev, status, **kw: {"severity": sev, "status": status, "title": "t", **kw}
+        h.write_text(json.dumps({"findings": dict(enumerate([
+            row("critical", "unverified"), row("high", "confirmed", category="compliance"), row("high", "suspicion"),
+            row("high", "fixed"), row("high", "confirmed", category="quality"), row("medium", "confirmed")]))}))
+        assert [f["severity"] for f in gate(h, "high")[0]] == ["critical", "high"] and gate(h, "high")[1] == 1
+        assert [f["severity"] for f in gate(h, "critical")[0]] == ["critical"]
+        r = Path(t) / "repo"
+        r.mkdir()
+        (r / "big.js").write_text("a = 1\n" * 40_000)
+        (r / "big.min.js").write_text("a = 1\n" * 40_000)
+        assert too_big(r) == ["big.js"] and review_files(r, {"changedFiles": ["big.js"]}) == []
+    with contextlib_quiet():
+        assert verdict("high", [("p", {"severity": "high", "title": "t"})], 0, ["x"]) == 1
+        assert verdict("high", [], 0, ["x"]) == 2 and verdict("high", [], 3, []) == 0
     hint = cross_ref_hint(["src/routes/orders.js", "src/middleware/auth.js", "src/policies/orderPolicy.js", "src/models/order.js"])
     assert "middleware/auth.js" in hint and "policies/orderPolicy.js" in hint and "routes/orders.js" not in hint, hint
     assert cross_ref_hint(["src/routes/orders.js", "src/models/order.js"]) == ""  # no auth/middleware file: nothing to hint
