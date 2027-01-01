@@ -571,6 +571,7 @@ def merge_parts(parts, files, executive=None):
     s = m["summary"] = dict(m["summary"])
     if executive or len(execs) > 1:
         s["executive"] = executive or "\n\n".join(execs)
+    s["joined"] = not executive and len(execs) > 1  # per-pass notes, not yet one summary for the client
     s["scope"] = f"{s.get('scope', '')} AI review read {len(m['reviewed'])} of {len(files)} source files in full.".strip()
     if left:
         s["limitations"] = (f"{s.get('limitations', '')} {len(left)} source files were not read by the AI review "
@@ -1025,7 +1026,7 @@ def final_summary(repo, out, cfg, merged):
     prompt = (
         f"Read {out}/review.json (the combined security review of the repo in the current directory). "
         "Write ONE executive summary for a non-technical client, in the style of its `summary.executive` "
-        "(3-6 sentences, business terms, what to do first, no tool names, CWE numbers or file paths), "
+        "(2-3 short sentences, business terms, what to do first, no tool names, CWE numbers or file paths), "
         "covering every finding in `added` and every confirmed verdict. A verdict for an `added` id replaces what "
         "`added` says about it: leave it out when the verdict is `false-positive`. Never write a secret value. "
         'Reply with ONLY {"executive": "..."} as your entire final message - valid JSON, no markdown '
@@ -1106,8 +1107,18 @@ def compliance_pass(repo, out, cfg, profile):
     data = extract_json(result)
     if not compliance.answers(data):
         say(f"compliance pass returned no usable JSON ({err or 'unparseable output'}); the report says it was not assessed")
+        cfg["compliance_error"] = failure_reason(err, cfg)
         data = None
     return data, t, c
+
+
+def failure_reason(err, cfg):
+    """A pass error in words a client understands."""
+    if err == "TimeoutExpired":
+        return f"timed out after {cfg['review_timeout_sec'] // 60} minutes"
+    if str(err).startswith("rc="):
+        return "the AI service returned an error, often a usage or rate limit"
+    return f"crashed with {err}" if err else "the answer could not be read"
 
 
 def auto_parallel(n_files, cap):
@@ -1139,6 +1150,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
     # 0 = no limit: enough passes for every file, plus 2 for files a pass was given but did not read
     batches_left, retries = cfg["review_max_passes"] or len(make_batches(repo, todo, max_files, max_kb)) + 2, 1
     new = 0  # passes that answered in this run
+    errors = []  # why passes returned nothing, for the report's coverage warning
     while left and batches_left > 0:
         # A round queues every pass the current budget allows (not just `parallel` of them) and feeds
         # them through a pool of `parallel` workers continuously: a worker that finishes early picks up
@@ -1165,6 +1177,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
                     t, c, err, result = fut.result()
                 except Exception as e:  # a pass that crashed (not just a bad response) must not lose
                     say(f"AI review pass {k} crashed ({type(e).__name__}: {e})")  # the rest of this round
+                    errors.append(failure_reason(type(e).__name__, cfg))
                     continue
                 tokens, cost = tokens + t, cost + c
                 data = extract_json(result)
@@ -1180,6 +1193,7 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
                     new += 1
                 else:
                     say(f"AI review pass {k} returned no usable JSON ({err or 'unparseable output'})")
+                    errors.append(failure_reason(err, cfg))
         if got < len(labeled) and retries and got:  # a pass that wrote nothing (overload, crash) is retried once,
             retries -= 1                             # and does not use up the pass limit
             batches_left += len(labeled) - got
@@ -1201,6 +1215,10 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
         tokens, cost = tokens + t, cost + c
     def finish(m):  # the second reviewer's verdict wins over the first one
         m["profile"] = profile
+        if left:
+            m["unread_why"] = (f"{len(errors)} review pass(es) returned no result ({', '.join(sorted(set(errors)))})." if errors
+                               else f"the limit of {cfg['review_max_passes']} review pass(es) was reached." if cfg["review_max_passes"]
+                               else "the review passes did not get to them.")
         for i, v in checks.items():
             m["verdicts"][i] = {**(m["verdicts"].get(i) or {}), **v, "second_checked": True}
         for a in m["added"]:  # a cached review keeps added findings, not their verdicts
@@ -1235,6 +1253,9 @@ def ai_review(repo, out, cfg, files, stacks=(), cache_path=None, answers_path=No
         with Heartbeat("compliance assessment"):
             got, t, c = compliance_pass(repo, out, cfg, profile)
         tokens, cost = tokens + t, cost + c
+        if not got:
+            merged["compliance_why"] = f"The compliance check returned no result: {cfg.get('compliance_error', 'unknown error')}."
+            (out / "review.json").write_text(json.dumps(merged, indent=1))
         if got:
             merged["compliance"] = {**got, "assessed": today.isoformat(timespec="seconds"), "code": code, "key": business.key(profile)}
             (out / "review.json").write_text(json.dumps(merged, indent=1))

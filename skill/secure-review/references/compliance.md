@@ -4,7 +4,8 @@ The rules to check were selected from the business profile and are listed below.
 This is not legal advice. Never claim the product "is compliant".
 
 - Search the whole repository, not only recently changed files.
-- `status`: `pass` (the control is in the code, cite `file:line`), `fail` (needed here and missing or broken),
+- `status`: `pass` (the control is in the code, cite `file:line`), `partial` (there, but not complete: say what is
+  missing), `fail` (needed here and missing or broken),
   `not-verified` (lives outside the code: contracts, policies, hosting), `not-applicable` (say why).
 - Before a `fail` for something missing, search for it under other names, and say what you searched.
 - A back end with no user interface may get its consent and notice from another repository: that is

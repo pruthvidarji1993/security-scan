@@ -2,6 +2,28 @@
 
 ![security-scan: security, business-logic and compliance checks for any project, in one report](docs/social-preview.png)
 
+## 🚀 Run it
+
+> [!TIP]
+> **Open a terminal in your project folder, copy one command, press Enter.**
+
+```bash
+# Scan the project you are in (asks a few questions first)
+bash <(curl -fsSL -H "Accept: application/vnd.github.raw" https://api.github.com/repos/pruthvidarji1993/security-scan/contents/run.sh)
+```
+
+```bash
+# Scan another folder
+bash <(curl -fsSL -H "Accept: application/vnd.github.raw" https://api.github.com/repos/pruthvidarji1993/security-scan/contents/run.sh) /path/to/project
+```
+
+```bash
+# Free scanners only, no AI review and no tokens
+bash <(curl -fsSL -H "Accept: application/vnd.github.raw" https://api.github.com/repos/pruthvidarji1993/security-scan/contents/run.sh) --no-ai
+```
+
+You need `python3` 3.10+ and `git`; the AI review also needs the `claude` CLI. Details: [Quick start](#quick-start).
+
 ## What is this?
 
 **security-scan** is a one-command checkup for any software project. Point it at a project folder and it tells
@@ -30,7 +52,7 @@ runs the right security tools for it, and can then have Claude read your code fo
   Claude review looks for exactly that, and a second pass tries to disprove every Critical and High finding.
 - **One report, ready for a client.** Plain language, the affected file and line, how it could be exploited, and how
   to fix it. Secrets are masked, and the report is checked before it is saved.
-- **Honest about limits.** What was not checked says so. It never claims a product is secure or compliant.
+- **Honest about limits.** What was not checked says so. It never claims a product is secure. Compliance results come from reading the code and are not a certification.
 - **Safe to run.** `scan.py` / `run.sh` only read your project and save reports outside it.
 - **Pay only for what you choose.** Scanners are free. The Claude review is optional, and its cost is shown.
 - **One developer or a whole team.** Run it by hand, on several repositories together, on a schedule, in CI with a
@@ -216,12 +238,12 @@ Without `--fail-on` the step passes even when findings exist. To fail the build,
 
 The report starts with a cover (audit ID, created and updated dates, version), then:
 
-1. **Executive summary:** score, overall risk, compliance rating, what to do first
+1. **Executive summary:** score, overall risk, GDPR (or main rule) percentage, what to do first, top risks
 2. **Risk context:** which sensitive data the findings put at risk (when the review identified it)
-3. **Compliance:** each rule, why it was chosen, what was seen in the code, gaps and linked findings
+3. **Compliance:** a score per rule (Compliant, Partial compliance or Not compliant), each requirement, and why the rule applies
 4. **Scope and method:** what was and was not checked
 5. **Project snapshot:** product, users, flows, countries, framework support, API routes and their login checks
-6. **Detailed findings**, **action plan**, and **appendices** (OWASP checklists and all findings)
+6. **Detailed findings** and **appendices** (OWASP checklists, all findings grouped by type, a glossary)
 
 - **Overall risk** is the worst confirmed security problem: Critical, High, Moderate, Low, or
   No confirmed issues. A confirmed Critical or High compliance problem raises it too.

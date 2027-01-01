@@ -157,6 +157,7 @@ with it.
 - Explain a technical term the first time, for example: "IDOR (opening another user's record by changing its ID)".
 - Say what can happen to users, data or money before saying how.
 - No filler, no marketing words, and no claim you did not check.
+- Keep descriptions short: `detail`, `why` and each top risk `text` are at most two short sentences.
 
 ## 4. Write `<out>/review.json`
 
@@ -165,7 +166,7 @@ with it.
   "profile": { "product": { "value": "...", "status": "known", "evidence": "README.md" }, "countries": [], "signals": {} },
   "compliance": { "checks": [ { "id": "P1", "status": "fail", "evidence": "signup.tsx:40 ...", "fix": "...", "findings": ["A001"] } ] },
   "summary": {
-    "executive": "3-6 sentences for a non-technical client: overall posture, the most serious risks in business terms, what to do first. Blank line between paragraphs.",
+    "executive": "2-3 short sentences for a non-technical client: overall posture, the most serious risks in business terms, what to do first. Blank line between paragraphs.",
     "scope": "What was reviewed: mode, stacks, projects.",
     "limitations": "Tools that did not run and why, areas not reviewed, anything assumed."
   },
@@ -212,9 +213,9 @@ the file:line (or report the control as missing). This is code review: the repor
 runtime testing was done.
 
 The report is branded (logo from `assets/logo.png`, embedded) and has, in order: executive summary, risk context,
-compliance, scope and method, project snapshot, detailed findings, how the findings connect, compliance and code
-quality, what is done well, action plan, appendices. A section with nothing to show is left out. Give every verdict
-a short plain-English `title` and a concrete `fix` so the action plan reads well.
+compliance (a score per rule), scope and method, project snapshot, detailed findings, how the findings connect,
+compliance and code quality, what is done well, appendices. A section with nothing to show is left out. Give every verdict
+a short plain-English `title` and a concrete `fix` so the appendix reads well.
 
 A verdict may set `title`, `fix`, `trace` and `exploit` when the scanner's raw wording is unclear or has no fix.
 `status` is `confirmed`, `suspicion` or `false-positive`; findings with no

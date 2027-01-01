@@ -176,7 +176,7 @@ def check_list(rules):
 
 STATUS_WORDS = {"pass": "pass", "passed": "pass", "fail": "fail", "failed": "fail", "gap": "fail",
                 "not-verified": "not-verified", "not-applicable": "not-applicable", "n/a": "not-applicable",
-                "missing": "fail", "partial": "not-verified", "unknown": "not-verified", "cannot-tell": "not-verified"}
+                "missing": "fail", "partial": "partial", "partly": "partial", "partly-met": "partial", "unknown": "not-verified", "cannot-tell": "not-verified"}
 
 
 def answers(data):

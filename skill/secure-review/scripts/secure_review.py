@@ -371,7 +371,7 @@ SEVERITY_MEANING = {
              "Fix before release."),
     "medium": ("Real weakness that needs a specific condition, or weakens other defences.",
                "Hardcoded credentials in code, missing CSRF or rate limits, risky settings, missing lockfile, vulnerable but unreachable libraries.",
-               "Fix in the next sprint."),
+               "Fix soon."),
     "low": ("Minor hardening gap with little direct impact.",
             "Missing security headers, verbose errors, packages only behind a newer version, best-practice gaps.",
             "Backlog; fix when touching that code."),
@@ -1381,7 +1381,8 @@ def limited_review(meta, review):
         out.append("The AI review covered only: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a in focus)
                    + ". Not reviewed: " + ", ".join(FOCUS_AREAS[a] for a in FOCUS_AREAS if a not in focus) + ".")
     if unread:
-        out.append(f"The AI review did not read {unread} source file(s). The next scan reads them first.")
+        why = f" Reason: {review['unread_why']}" if review.get("unread_why") else ""
+        out.append(f"The AI review did not read {unread} source file(s).{why} The next scan reads them first.")
     return out + too_big_note(meta)
 
 
@@ -1716,6 +1717,12 @@ def cmd_report(a):
     d = Path(a.dir).resolve()
     scan = json.loads((d / "scan.json").read_text())
     review = tidy(json.loads((d / "review.json").read_text())) if (d / "review.json").exists() else {}
+    if review:
+        asked, answered = len(list(d.glob("review-files-*.txt"))), len(list(d.glob("review-[0-9]*.json")))
+        if asked > answered and not review.get("unread_why"):
+            review["unread_why"] = f"{asked - answered} of {asked} review passes returned no result; the error was not recorded."
+        if not review.get("compliance") and not review.get("compliance_why") and "compliance" in ((scan["meta"].get("ai") or {}).get("focus") or []):
+            review["compliance_why"] = "The compliance check returned no result in this scan; the error was not recorded."
     merged = merge(scan, review)  # fills defaults such as source="ai" on findings the review added
     secrets = secret_literals(scan["meta"]["root"], merged)
     # the project's own name and branch are on the cover: redacting them would blank ordinary text
@@ -2015,7 +2022,7 @@ def cmd_selftest(_):
     assert "mode: full" in page
     assert "base: origin/x (--base)" in scan_options({"mode": "diff", "base": "origin/x", "options": {"mode": "diff", "base": "origin/x", "types": "sast"}})
     assert "Security Audit &amp; Code Review" in ex and "window.print()" in ex and "<b>Prepared by: Zignuts Security Intelligence</b>" in ex and "Audit ID" in ex and "data:image/png" in ex
-    assert "Security score" in ex and "Detailed findings" in ex and "Action plan and next steps" in ex and "id='f-SEC-01'" in ex and "Phase 1: Hotfix" in ex
+    assert "Security score" in ex and "Detailed findings" in ex and "Action plan" not in ex and "id='f-SEC-01'" in ex and "Do these first" in ex and "B. All findings" in ex and "Security vulnerabilities (1)" in ex and "Phase 1" not in ex and "sprint" not in ex
     skipped = render({**scan, "tools": [tool("osv-scanner", ".", "skipped", "no lockfile")]}, {}, [])
     assert "Why:</b> no lockfile" in skipped and "Not covered:" in skipped and "1 check(s) did not run" in skipped
     grouped = render(scan, {}, rep)
@@ -2061,10 +2068,25 @@ def cmd_selftest(_):
     rows = compliance.results(prof, cp)
     assert len(rows) == len(compliance.check_list(rules)) and {r["status"] for r in rows} == {"fail", "not-verified"}
     page = render(scan, {"profile": prof, "compliance": cp}, [])
-    assert "Online pharmacy" in page and "1 gap(s) found" in page and "&lt;email&gt;" in page and "PCI DSS v4.0.1" in page
+    assert "Online pharmacy" in page and "Result: Not compliant." in page and "&lt;email&gt;" in page and "PCI DSS v4.0.1" in page
     assert "not legal advice" in page and "is compliant" not in page
+    import report_html
+    part = {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}, {"id": "P2", "status": "partial"},
+                                                      {"id": "P3", "status": "fail"}, {"id": "P4", "status": "not-applicable"}]}}
+    gdpr = report_html.compliance_areas(part)[0]
+    assert (gdpr["level"], gdpr["pct"], gdpr["met"], gdpr["partly"], gdpr["not_met"], gdpr["unknown"]) == ("Partial compliance", 50, 1, 1, 1, 11), gdpr
+    every = {"profile": prof, "compliance": {"checks": [{"id": c[0], "status": "pass"} for c in compliance.check_list(rules)]}}
+    assert {(a["level"], a["pct"]) for a in report_html.compliance_areas(every)} == {("Compliant", 100)}
+    assert report_html.compliance_areas({"profile": prof}) == []
+    noisy = render(scan, {"summary": {"executive": "Theme files only.", "joined": True}}, [])
+    assert "Theme files only" not in noisy and "No Critical or High security finding" in noisy
+    assert report_html.brief("One. Two.\n\nThree is far too long.", 12) == "One. Two." and report_html.brief("A long first sentence.", 5) == "A long first sentence."
+    assert "Compliance: Partial (GDPR 50%)" in render(scan, part, [])
+    kind = lambda **k: report_html.finding_type({"source": "ai", "title": "t", **k}, k.get("topic", ""))
+    assert [kind(), kind(title="API key in app"), kind(source="iac-checks"), kind(category="compliance"), kind(category="quality")] == [
+        "vuln", "secret", "build", "comp", "code"]
     assert "Not assessed" in render(scan, {}, [])
-    assert "no gaps visible" in render(scan, {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}]}}, [])
+    assert "<b>100%</b>" in render(scan, {"profile": prof, "compliance": {"checks": [{"id": "P1", "status": "pass"}]}}, [])
     import health
     assert health.version_of("Next.js", "^14.2.1") == "14" and health.version_of("Django", "==4.2.3") == "4.2"
     assert health.version_of("Node.js", ">=18") is None and health.version_of("Next.js", "14 || 15") is None
